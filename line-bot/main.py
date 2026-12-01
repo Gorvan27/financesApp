@@ -37,6 +37,7 @@ db.execute("create table if not exists seen(ref text primary key, tx_id text, ts
 db.execute("create table if not exists pending(msg_id text primary key, payload text, ts integer)")
 db.execute("create table if not exists written(msg_id text primary key, tx_id text, ts integer)")
 db.execute("create table if not exists groups(group_id text primary key, mode text, ts integer)")
+db.execute("create table if not exists orders(group_id text, name text, total real, paid real, items text, ts integer, primary key(group_id, name))")
 db.execute("create table if not exists summaries(group_id text, month text, ts integer, primary key(group_id, month))")
 if GROUP_ID:  # группа из старой настройки — DJ Shop
     db.execute("insert or ignore into groups values(?,?,?)", (GROUP_ID, "djshop", int(time.time())))
@@ -965,7 +966,12 @@ async def handle_event(ev):
     MODE.set(mode)
     if t == "text" and m.get("text", "").strip().lower().replace(" ", "") in ("#summary", "#итог", "#สรุป", "summary"):
         now = datetime.now(TH)
-        await line_reply(ev["replyToken"], await month_summary(mode, now.year, now.month, partial=True))
+        await line_reply(ev["replyToken"], await month_summary(mode, now.year, now.month, partial=True, group=group))
+        return
+    if t == "text" and mode == "tshirt" and m.get("text", "").strip().lower().replace(" ", "") in ("#orders", "#заказы", "#ออเดอร์"):
+        op = open_orders(group)
+        await line_reply(ev["replyToken"], ("⏳ Waiting for payment:\n" + "\n".join(
+            f"• {n}: {_money(t - pd)} left of {_money(t)}" for n, t, pd, _ in op)) if op else "✓ No unpaid orders.")
         return
     try:
         if t == "text":
@@ -1011,7 +1017,8 @@ async def setup_group(ev, group, arg):
     tips = {"djshop": "Send bank slips / PDFs — I save them as DJ Shop expenses.",
             "personal": "Write like «-155 7-Eleven milk, bread» or «-50 -60 -180 total: 290», or send receipt photos / slips. "
                         "Cash by default. Category: Food, Transport, Shopping… (any language).",
-            "tshirt": "Write like «+1000 deposit», «+2500 3 shirts», or send slips. Refund: «-500 refund». Cash by default."}
+            "tshirt": "Send order sheets (ใบสั่งซื้อ) with designs, «+1000 deposit», «+1550 <customer>», or slips. "
+                      "Refund: «-500 refund». Cash by default. #orders — unpaid balances."}
     await line_reply(ev["replyToken"], f"✓ This group = {MODES[mode]}.\n{tips[mode]}\n#summary — totals for this month.")
 
 
@@ -1065,7 +1072,18 @@ SYSTEM_TSHIRT = """Ты ведёшь учёт ПРОДАЖ магазина фу
 • wallet: "cash" по умолчанию для заметок; "card" для слипов.
 • date: со слипа (буддийский год −543), у заметки — null. source_index — номер вложения/подписи.
 • Болтовня и вопросы без суммы — не записи. Ничего нет — пустой entries.
-• category — всегда "Nita T-shirts". confidence="low", если сомневаешься."""
+• category — всегда "Nita T-shirts". confidence="low", если сомневаешься.
+• ใบสั่งซื้อ (бланк заказа NITA CUSTOM PRINT): таблица ไซส์ / จำนวน / ราคาต่อตัว / รวม, ниже
+  จำนวนรวม (штук), ยอดรวม (сумма заказа), มัดจำแล้ว / ชำระมัดจำแล้ว (уже внесён депозит),
+  ยอดคงเหลือ (осталось доплатить). Это ОДНА запись: order_name — имя клиента / бренда / надпись с
+  дизайна (с бланка или с картинок дизайна рядом, напр. «สท.นะ สายบุญหนองปลาไหล», «Sicha Karaoke»),
+  order_total = ยอดรวม, order_paid = сколько УЖЕ оплачено всего (มัดจำ; если ยอดคงเหลือ 0 или
+  «ชำระครบ» — весь ยอดรวม), amount = order_paid, order_items — коротко по-английски, напр.
+  «17 white T-shirts S1 L10 XL6 ×150» или «8 black polo L6 XL2 ×250». description: «deposit»,
+  «full payment» или «final payment». Картинки дизайна и логотипы — контекст этого заказа
+  (context_indexes), не отдельные записи. Несколько бланков = несколько заказов.
+• Доплата по заказу («+1550 สท.นะ», слип с подписью имени клиента) — если клиент есть в списке
+  открытых заказов ниже, поставь order_name ТОЧНО как в списке; order_total/order_paid — null."""
 
 ENTRY_TOOL = {
     "name": "record_entries",
@@ -1083,6 +1101,11 @@ ENTRY_TOOL = {
             "ref": {"type": ["string", "null"]},
             "refund": {"type": "boolean"},
             "source_index": {"type": "integer"},
+            "context_indexes": {"type": "array", "items": {"type": "integer"}},
+            "order_name": {"type": ["string", "null"], "description": "клиент/бренд заказа футболок"},
+            "order_total": {"type": ["number", "null"]},
+            "order_paid": {"type": ["number", "null"], "description": "оплачено по заказу ВСЕГО на бланке"},
+            "order_items": {"type": ["string", "null"]},
             "confidence": {"type": "string", "enum": ["high", "low"]},
             "issue": {"type": ["string", "null"]},
         }, "required": ["type", "amount", "category", "wallet", "date", "description", "source_index", "confidence"]}}},
@@ -1099,7 +1122,12 @@ async def process_simple(group, items, reply_token, mode):
     lines, written = [], []
     for chunk in chunk_units(split_units(items), MAX_ATT_PER_CALL):
         try:
-            res = await analyze(chunk, SYSTEM_PERSONAL if mode == "personal" else SYSTEM_TSHIRT, ENTRY_TOOL)
+            system = SYSTEM_PERSONAL
+            if mode == "tshirt":
+                op = open_orders(group)
+                system = SYSTEM_TSHIRT + ("\nОткрытые заказы (осталось доплатить): " + "; ".join(
+                    f"{n} — {t - pd:g} of {t:g}" for n, t, pd, _ in op) if op else "\nОткрытых заказов нет.")
+            res = await analyze(chunk, system, ENTRY_TOOL)
         except Exception as e:
             log.exception("analyze failed")
             lines.append(f"⚠️ Could not read these messages ({type(e).__name__}). Please re-send.")
@@ -1110,6 +1138,13 @@ async def process_simple(group, items, reply_token, mode):
             idx = e.get("source_index") or 0
             src = chunk[idx] if 0 <= idx < len(chunk) else chunk[0]
             typ = e.get("type") if e.get("type") in ("expense", "income") else "expense"
+            order_note = None
+            if mode == "tshirt" and typ == "income" and (e.get("order_name") or "").strip():
+                r = apply_order(group, e)
+                if r is None:
+                    lines.append(f"↺ Order «{e['order_name']}» — already recorded, nothing new paid")
+                    continue
+                e["amount"], order_note = r
             if mode == "tshirt":
                 cat = "Nita T-shirts"
             else:
@@ -1120,7 +1155,7 @@ async def process_simple(group, items, reply_token, mode):
                  "ref": clean_ref(e.get("ref")), "wallet": "w_card" if e.get("wallet") == "card" else "w_cash",
                  "image_index": idx if src.get("kind") in ("image", "pdf") else
                  next((j for j, it in enumerate(chunk) if it.get("kind") in ("image", "pdf")), 0),
-                 "context_indexes": [], "_type": typ, "_cat": cat, "refund": bool(e.get("refund"))}
+                 "context_indexes": [i for i in (e.get("context_indexes") or []) if isinstance(i, int)], "_type": typ, "_cat": cat, "refund": bool(e.get("refund"))}
             check = None
             if not p["date"]:
                 p["date"] = msg_date([src]) or datetime.now(TH).strftime("%Y-%m-%d")
@@ -1132,6 +1167,8 @@ async def process_simple(group, items, reply_token, mode):
                 check = check or e.get("issue") or "not sure"
             if not p["description"]:
                 p["description"] = CAT_LABEL.get(cat, cat)
+            if order_note:
+                p["description"] = order_note
             if p["refund"] and not p["description"].lower().startswith(("↩", "refund")):
                 p["description"] = "↩️ Refund — " + p["description"]
             if check:
@@ -1158,6 +1195,48 @@ async def process_simple(group, items, reply_token, mode):
         db.commit()
 
 
+# ════════ заказы футболок: депозит → доплата ════════
+def _okey(name: str) -> str:
+    return re.sub(r"\s+", " ", (name or "").strip().lower())
+
+
+def open_orders(group: str) -> list:
+    return [r for r in db.execute("select name, total, paid, items from orders where group_id=? and paid < total - 0.5 "
+                                  "and ts > ? order by ts", (group, int(time.time()) - 120 * 86400)).fetchall()]
+
+
+def apply_order(group: str, e: dict):
+    """Бланк или доплата → (сумма к записи, описание) или None, если новых денег нет (повторный бланк)."""
+    name = e["order_name"].strip()
+    row = db.execute("select name, total, paid, items from orders where group_id=? and name=?", (group, name)).fetchone() \
+        or next((r for r in db.execute("select name, total, paid, items from orders where group_id=?", (group,)).fetchall()
+                 if _okey(r[0]) == _okey(name)), None)
+    prev_total, prev_paid, items = (row[1], row[2], row[3]) if row else (0.0, 0.0, "")
+    name = row[0] if row else name
+    total = float(e.get("order_total") or prev_total or 0)
+    items = e.get("order_items") or items or ""
+    if e.get("order_paid") is not None:       # бланк: оплачено всего → записываем только разницу
+        paid = float(e["order_paid"])
+        amount = paid - prev_paid
+    else:                                       # доплата заметкой / слипом
+        amount = abs(float(e.get("amount") or 0))
+        paid = prev_paid + amount
+    if amount <= 0.5:
+        if total and total != prev_total:
+            db.execute("insert or replace into orders values(?,?,?,?,?,?)", (group, name, total, prev_paid, items, int(time.time())))
+            db.commit()
+        return None
+    db.execute("insert or replace into orders values(?,?,?,?,?,?)", (group, name, total or paid, paid, items, int(time.time())))
+    db.commit()
+    left = (total or paid) - paid
+    stage = "full payment" if not prev_paid and left <= 0.5 else "deposit" if not prev_paid else \
+        "final payment" if left <= 0.5 else "part payment"
+    desc = f"{name}: {items} · {stage}" if items else f"{name} · {stage}"
+    if total:
+        desc += f" · paid {paid:,.0f} of {total:,.0f}" + (f", left {left:,.0f}" if left > 0.5 else " ✔")
+    return amount, desc
+
+
 # ════════ итоги месяца ════════
 def _row_date(v) -> str:
     v = str(v)
@@ -1179,7 +1258,7 @@ def _money(n: float) -> str:
     return f"{n:,.0f}".replace(",", " ") + " ฿"
 
 
-async def month_summary(mode: str, y: int, m: int, partial: bool = False) -> str:
+async def month_summary(mode: str, y: int, m: int, partial: bool = False, group: str | None = None) -> str:
     rows = await sheet_rows()
     if rows is None:
         return "⚠️ Could not read the table right now — try #summary later."
@@ -1210,6 +1289,10 @@ async def month_summary(mode: str, y: int, m: int, partial: bool = False) -> str
         ref = [r for r in live if r["type"] == "expense" and r["cat"].lower() == "nita t-shirts"]
         si, sr = sum(r["amount"] for r in inc), sum(r["amount"] for r in ref)
         out += [f"Sales: {_money(si)} ({len(inc)} entries)"] + ([f"Refunds: −{_money(sr)}", f"Net: {_money(si - sr)}"] if ref else [])
+        if group:
+            op = open_orders(group)
+            if op:
+                out.append(f"⏳ Waiting for payment: {_money(sum(t - pd for _, t, pd, _ in op))} ({len(op)} orders) — #orders")
         checks = sum("CHECK" in r["note"] for r in inc + ref)
     else:
         skip = {"dj shop", "nita t-shirts"}
@@ -1240,7 +1323,7 @@ async def monthly_loop():
                 for gid, mode in db.execute("select group_id, mode from groups").fetchall():
                     if db.execute("select 1 from summaries where group_id=? and month=?", (gid, ym)).fetchone():
                         continue
-                    text = await month_summary(mode, py, pm)
+                    text = await month_summary(mode, py, pm, group=gid)
                     if text.startswith("⚠️ Could not read"):
                         break  # таблица недоступна — попробуем в следующий раз
                     if await line_push(gid, text):
