@@ -7,7 +7,7 @@ Shop Accountant — LINE-бот учёта расходов DJ Shop.
 
 Режим DRY_RUN=1 (по умолчанию): бот только отвечает «записал бы», в таблицу не пишет.
 """
-import asyncio, base64, hashlib, hmac, io, json, logging, os, re, sqlite3, time, uuid
+import asyncio, contextvars, base64, hashlib, hmac, io, json, logging, os, re, sqlite3, time, uuid
 from datetime import datetime, timezone, timedelta
 
 import httpx
@@ -36,6 +36,10 @@ db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.execute("create table if not exists seen(ref text primary key, tx_id text, ts integer)")
 db.execute("create table if not exists pending(msg_id text primary key, payload text, ts integer)")
 db.execute("create table if not exists written(msg_id text primary key, tx_id text, ts integer)")
+db.execute("create table if not exists groups(group_id text primary key, mode text, ts integer)")
+db.execute("create table if not exists summaries(group_id text, month text, ts integer, primary key(group_id, month))")
+if GROUP_ID:  # группа из старой настройки — DJ Shop
+    db.execute("insert or ignore into groups values(?,?,?)", (GROUP_ID, "djshop", int(time.time())))
 db.execute("delete from seen where ref like '%XX%' or ref like '%xx%'")  # старые «ref» = маска счёта
 db.commit()
 db.commit()
@@ -247,7 +251,7 @@ def short(t: str, n: int = 140) -> str:
     return t if len(t) <= n else t[:n].rsplit(" ", 1)[0] + "…"
 
 
-async def analyze(items: list) -> dict:
+async def analyze(items: list, system: str | None = None, tool: dict | None = None) -> dict:
     content = []
     for i, it in enumerate(items):
         if it["kind"] == "image":
@@ -263,8 +267,8 @@ async def analyze(items: list) -> dict:
     async with httpx.AsyncClient(timeout=120) as c:
         r = await c.post("https://api.anthropic.com/v1/messages",
                          headers={"x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01"},
-                         json={"model": CLAUDE_MODEL, "max_tokens": 4000, "system": SYSTEM,
-                               "tools": [TOOL], "tool_choice": {"type": "tool", "name": "record_payments"},
+                         json={"model": CLAUDE_MODEL, "max_tokens": 4000, "system": system or SYSTEM,
+                               "tools": [tool or TOOL], "tool_choice": {"type": "tool", "name": (tool or TOOL)["name"]},
                                "messages": [{"role": "user", "content": content}]})
         r.raise_for_status()
         for block in r.json()["content"]:
@@ -477,7 +481,9 @@ def fmt(p: dict) -> str:
         pass
     desc = p.get("description") or "no description"
     w = "💵 Cash" if p.get("wallet") == "w_cash" else "💳 Card"
-    return f"{amt} ฿ · {desc} · {d} · {w}"
+    sign = "+" if p.get("_type") == "income" else ""
+    cat = f" · {CAT_LABEL.get(p['_cat'], p['_cat'])}" if p.get("_cat") and MODE.get() == "personal" else ""
+    return f"{sign}{amt} ฿ · {desc}{cat} · {d} · {w}"
 
 
 async def write(p: dict, items: list, all_pays: list | None = None) -> tuple[bool, str]:
@@ -494,7 +500,7 @@ async def write(p: dict, items: list, all_pays: list | None = None) -> tuple[boo
         txid = f"{txid}_r{int(time.time()) % 1000000}"
     if DRY_RUN:
         return True, txid
-    tx = {"id": txid, "type": "expense", "amount": round(float(p["amount"]), 2), "cat": CATEGORY,
+    tx = {"id": txid, "type": p.get("_type") or "expense", "amount": round(float(p["amount"]), 2), "cat": p.get("_cat") or CATEGORY,
           "note": ("'" if re.match(r"[=+\-@]", p.get("description") or "") else "") + (p.get("description") or ""),
           "date": p["date"], "cur": "THB",
           "tags": "line," + ("check," if p.get("_check") else "") + ("refund," if p.get("refund") else "") + "wallet:" + (p.get("wallet") or "w_card"), "walletId": p.get("wallet") or "w_card", "createdAt": datetime.now(timezone.utc).isoformat(), "hasReceipt": bool(items)}
@@ -647,6 +653,9 @@ async def process_batch(key):
     if not b:
         return
     group, all_items = key[0], b["items"]
+    if MODE.get() in ("personal", "tshirt"):
+        await process_simple(group, all_items, b.get("reply"), MODE.get())
+        return
     if not any(i["kind"] in ("image", "pdf") for i in all_items):
         # без вложений: пишем только явные записи наличными («Wood 1200 cash»), остальное — переписка
         if not await process_cash_notes(group, all_items, b.get("reply")):
@@ -882,7 +891,7 @@ def deserialize(items):
 async def handle_text(ev, group):
     text = ev["message"].get("text", "").strip().lower()
     quoted = ev["message"].get("quotedMessageId")
-    if not quoted and text in ("+", "yes", "да"):
+    if MODE.get() == "djshop" and not quoted and text in ("+", "yes", "да"):
         last = db.execute("select msg_id from pending where ts>? order by ts desc limit 1",
                           (int(time.time()) - 900,)).fetchone()
         quoted = last[0] if last else None
@@ -941,13 +950,23 @@ async def handle_event(ev):
     src = ev.get("source", {})
     group = src.get("groupId") or src.get("roomId")
     if ev.get("type") == "join" and group:
-        await line_reply(ev["replyToken"], f"Hi! I'm Shop Accountant 🧾 I record DJ Shop expenses from bank slips and PDFs.\nGroup ID: {group}")
+        await line_reply(ev["replyToken"], "Hi! I'm the accountant bot 🧾 Tell me what this group is for — send one of:\n"
+                         "#setup djshop — DJ Shop expenses\n#setup personal — personal expenses\n#setup tshirt — T-shirt sales")
         return
     if ev.get("type") != "message" or not group:
         return
-    if GROUP_ID and group != GROUP_ID:
-        return  # бот работает только в одной группе
     m = ev["message"]; t = m["type"]
+    if t == "text" and m.get("text", "").strip().lower().startswith("#setup"):
+        await setup_group(ev, group, m["text"].strip().lower().split()[1:2])
+        return
+    mode = group_mode(group)
+    if not mode:
+        return  # группа не настроена — молчим
+    MODE.set(mode)
+    if t == "text" and m.get("text", "").strip().lower().replace(" ", "") in ("#summary", "#итог", "#สรุป", "summary"):
+        now = datetime.now(TH)
+        await line_reply(ev["replyToken"], await month_summary(mode, now.year, now.month, partial=True))
+        return
     try:
         if t == "text":
             await handle_text(ev, group)
@@ -966,6 +985,276 @@ async def handle_event(ev):
                 pass
 
 
+# ════════ группы: DJ Shop / личные траты / продажи футболок ════════
+MODE = contextvars.ContextVar("mode", default="djshop")
+MAX_GROUPS = int(os.environ.get("MAX_GROUPS", "3"))
+SHEET_LINK = os.environ.get("SHEET_LINK", "")
+MODES = {"djshop": "DJ Shop expenses", "personal": "personal expenses", "tshirt": "Nita T-shirts sales"}
+
+
+def group_mode(group: str) -> str | None:
+    row = db.execute("select mode from groups where group_id=?", (group,)).fetchone()
+    return row[0] if row else None
+
+
+async def setup_group(ev, group, arg):
+    mode = {"dj": "djshop", "djshop": "djshop", "shop": "djshop", "personal": "personal", "me": "personal",
+            "tshirt": "tshirt", "t-shirt": "tshirt", "tshirts": "tshirt", "sales": "tshirt"}.get(arg[0] if arg else "")
+    if not mode:
+        await line_reply(ev["replyToken"], "Use: #setup djshop | #setup personal | #setup tshirt")
+        return
+    known = db.execute("select count(*) from groups where group_id!=?", (group,)).fetchone()[0]
+    if not group_mode(group) and known >= MAX_GROUPS:
+        await line_reply(ev["replyToken"], f"⛔ Limit of {MAX_GROUPS} groups reached — this group is not connected.")
+        return
+    db.execute("insert or replace into groups values(?,?,?)", (group, mode, int(time.time()))); db.commit()
+    tips = {"djshop": "Send bank slips / PDFs — I save them as DJ Shop expenses.",
+            "personal": "Write like «-155 7-Eleven milk, bread» or «-50 -60 -180 total: 290», or send receipt photos / slips. "
+                        "Cash by default. Category: Food, Transport, Shopping… (any language).",
+            "tshirt": "Write like «+1000 deposit», «+2500 3 shirts», or send slips. Refund: «-500 refund». Cash by default."}
+    await line_reply(ev["replyToken"], f"✓ This group = {MODES[mode]}.\n{tips[mode]}\n#summary — totals for this month.")
+
+
+# категории приложения: встроенные — по id, свои — по названию
+EXP_CATS = ["food", "transport", "entertainment", "health", "shopping", "housing", "other",
+            "Family", "For business", "Beaty", "Traveling"]
+INC_CATS = ["salary", "freelance", "gift", "investment"]
+CAT_LABEL = {c: c.capitalize() for c in EXP_CATS + INC_CATS if c.islower()}
+
+SYSTEM_PERSONAL = """Ты ведёшь личный учёт денег Ивана (Паттайя, Таиланд). Тебе дают пачку сообщений из его
+LINE-группы: текстовые заметки трат (обычно НАЛИЧНЫМИ), фото чеков, иногда банковские слипы.
+Языки: русский, английский, тайский — вперемешку.
+
+Каждая трата → одна запись в entries.
+• Заметка «-155 7-Eleven молоко хлеб» → amount=155, description «7-Eleven: молоко, хлеб».
+• Несколько чисел с минусом подряд и/или список товаров с ценами, обычно с «total: N» / «итого» /
+  «รวม» — это ОДНА покупка: amount = total; если total не написан — сумма чисел. В items_sum
+  запиши сумму отдельных чисел (без total), в total — число после total (или null).
+  description: место + товары с ценами коротко: «7-Eleven: water 14, bread 30, eggs 60».
+• Если в одном сообщении явно РАЗНЫЕ покупки (разные места/категории, каждая со своей суммой и
+  без общего total) — отдельные записи.
+• «+500 …» — поступление: type="income", категория из salary / freelance / gift / investment.
+• Фото чека: amount = итог (Total / รวม / ยอดสุทธิ / ИТОГО), date — с чека, description — магазин
+  и главные товары. Если заметка и чек про одну покупку — ОДНА запись (сумма из заметки, если она
+  есть, иначе с чека). Слип банка: сумма перевода (после «จำนวนเงิน» / «เงินออก»), НЕ остаток
+  «คงเหลือ»; wallet="card".
+• Категория (category) — ТОЛЬКО из списка:
+  food (еда, продукты, 7-Eleven, 7.11, кафе, рестораны, кофе, Makro, Lotus's, ร้านอาหาร),
+  transport (такси, Grab, Bolt, бензин, байк, парковка), entertainment (кино, бар, клуб, игры),
+  health (аптека, врач, анализы), shopping (одежда, носки, обувь, техника, бытовое),
+  housing (аренда, свет, вода, интернет дома), Family (семья, родные), Beaty (салон, косметика,
+  стрижка, маникюр), Traveling (путешествия, отели, авиабилеты, поездки), For business (для работы),
+  other — если ничего не подходит. Если человек САМ написал категорию (по-русски / по-тайски /
+  по-английски) — переведи её на ближайшую из списка.
+• wallet: "cash" по умолчанию; "card" — если есть банковский слип или на чеке оплата картой.
+• date: с чека/слипа (тайские даты: буддийский год −543, ต.ค.=10, พ.ย.=11, ธ.ค.=12); у заметки
+  без даты — null (возьмём дату сообщения).
+• source_index — номер вложения/подписи, из которой запись (для заметки — номер её подписи).
+• Болтовня, вопросы, ссылки, числа без смысла траты — НЕ записи. Ничего не нашёл — пустой entries.
+• ref — номер операции со слипа (не номер счёта), иначе null. confidence="low", если сомневаешься."""
+
+SYSTEM_TSHIRT = """Ты ведёшь учёт ПРОДАЖ магазина футболок с печатью (Nita T-shirts, Паттайя). Тебе дают пачку
+сообщений из LINE-группы продаж: заметки «+1000 депозит», «+2500 3 футболки», фото слипов входящих
+переводов, иногда чеки. Языки: русский, английский, тайский.
+• Каждая продажа/предоплата/доплата → запись type="income". description коротко по-английски:
+  что продали, клиент, «deposit» / «final payment», если это видно.
+• Слип перевода, где деньги ПРИШЛИ магазину (รับโอน, เงินเข้า, получатель — магазин/владелец) → income,
+  wallet="card", amount — сумма перевода (не остаток «คงเหลือ»), ref — номер операции.
+• Возврат клиенту («-500 refund», «возврат», «คืนเงิน», «โอนคืน») → type="expense", refund=true.
+• Число без знака в контексте продажи — это продажа (+).
+• wallet: "cash" по умолчанию для заметок; "card" для слипов.
+• date: со слипа (буддийский год −543), у заметки — null. source_index — номер вложения/подписи.
+• Болтовня и вопросы без суммы — не записи. Ничего нет — пустой entries.
+• category — всегда "Nita T-shirts". confidence="low", если сомневаешься."""
+
+ENTRY_TOOL = {
+    "name": "record_entries",
+    "description": "Записать найденные траты/поступления",
+    "input_schema": {"type": "object", "properties": {"entries": {"type": "array", "items": {
+        "type": "object", "properties": {
+            "type": {"type": "string", "enum": ["expense", "income"]},
+            "amount": {"type": ["number", "null"]},
+            "category": {"type": "string", "enum": EXP_CATS + INC_CATS + ["Nita T-shirts"]},
+            "wallet": {"type": "string", "enum": ["cash", "card"]},
+            "date": {"type": ["string", "null"], "description": "YYYY-MM-DD, григорианский"},
+            "description": {"type": "string"},
+            "items_sum": {"type": ["number", "null"]},
+            "total": {"type": ["number", "null"]},
+            "ref": {"type": ["string", "null"]},
+            "refund": {"type": "boolean"},
+            "source_index": {"type": "integer"},
+            "confidence": {"type": "string", "enum": ["high", "low"]},
+            "issue": {"type": ["string", "null"]},
+        }, "required": ["type", "amount", "category", "wallet", "date", "description", "source_index", "confidence"]}}},
+        "required": ["entries"]},
+}
+HAS_NUM = re.compile(r"\d")
+
+
+async def process_simple(group, items, reply_token, mode):
+    """Личные траты и продажи футболок: заметки, чеки, слипы → записи сразу, сомнительное с ⚠️ CHECK."""
+    if not any(i["kind"] in ("image", "pdf") for i in items) and \
+            not any(HAS_NUM.search(i.get("text", "")) for i in items if i["kind"] == "text"):
+        return  # переписка без сумм
+    lines, written = [], []
+    for chunk in chunk_units(split_units(items), MAX_ATT_PER_CALL):
+        try:
+            res = await analyze(chunk, SYSTEM_PERSONAL if mode == "personal" else SYSTEM_TSHIRT, ENTRY_TOOL)
+        except Exception as e:
+            log.exception("analyze failed")
+            lines.append(f"⚠️ Could not read these messages ({type(e).__name__}). Please re-send.")
+            continue
+        for k, e in enumerate(res.get("entries") or []):
+            if e.get("amount") in (None, 0):
+                continue
+            idx = e.get("source_index") or 0
+            src = chunk[idx] if 0 <= idx < len(chunk) else chunk[0]
+            typ = e.get("type") if e.get("type") in ("expense", "income") else "expense"
+            if mode == "tshirt":
+                cat = "Nita T-shirts"
+            else:
+                cat = e.get("category")
+                if cat not in (EXP_CATS if typ == "expense" else INC_CATS):
+                    cat = "other" if typ == "expense" else "gift"
+            p = {"amount": abs(float(e["amount"])), "date": e.get("date"), "description": (e.get("description") or "").strip(),
+                 "ref": clean_ref(e.get("ref")), "wallet": "w_card" if e.get("wallet") == "card" else "w_cash",
+                 "image_index": idx if src.get("kind") in ("image", "pdf") else
+                 next((j for j, it in enumerate(chunk) if it.get("kind") in ("image", "pdf")), 0),
+                 "context_indexes": [], "_type": typ, "_cat": cat, "refund": bool(e.get("refund"))}
+            check = None
+            if not p["date"]:
+                p["date"] = msg_date([src]) or datetime.now(TH).strftime("%Y-%m-%d")
+            elif date_suspicious(p, [src]):
+                orig = repair_date(p, [src]); check = f"date unclear ({orig}), set {p['date'][8:]}.{p['date'][5:7]}"
+            if e.get("total") and e.get("items_sum") and abs(float(e["total"]) - float(e["items_sum"])) > 0.5:
+                check = f"total {e['total']:g} ≠ sum of items {e['items_sum']:g}"
+            elif e.get("confidence") != "high":
+                check = check or e.get("issue") or "not sure"
+            if not p["description"]:
+                p["description"] = CAT_LABEL.get(cat, cat)
+            if p["refund"] and not p["description"].lower().startswith(("↩", "refund")):
+                p["description"] = "↩️ Refund — " + p["description"]
+            if check:
+                p["description"] = f"⚠️ CHECK: {check} · {p['description']}"; p["_check"] = True
+            if not p["ref"]:
+                p["_txid"] = f"line_t{src['msg_id']}_{k}"
+            try:
+                ok, info = await write(p, chunk if src.get("kind") in ("image", "pdf") or any(
+                    it.get("kind") in ("image", "pdf") for it in chunk) else [], None)
+            except Exception as ex:
+                log.exception("write failed"); ok, info = False, f"error {type(ex).__name__}"
+            if ok:
+                lines.append(("📝 Would save: " if DRY_RUN else "✓ ") + fmt(p)); written.append(info)
+            elif info == "dup":
+                lines.append(f"↺ Already saved: {fmt(p)}")
+            else:
+                lines.append(f"⚠️ {fmt(p)} — {info}")
+    if not lines:
+        return
+    text = "\n".join(lines) + ("" if DRY_RUN or not written else "\n(mistake? reply \"cancel\" to this message)")
+    ids = await send_many(group, reply_token, [text])
+    if ids and written and not DRY_RUN:
+        db.execute("insert or replace into written values(?,?,?)", (ids[0], json.dumps(written), int(time.time())))
+        db.commit()
+
+
+# ════════ итоги месяца ════════
+def _row_date(v) -> str:
+    v = str(v)
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", v)
+    if m and "T" in v and v.endswith("Z"):  # дата из Sheets приходит в UTC — переводим в Бангкок
+        try:
+            return datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(TH).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return v[:10]
+
+
+def _norm_cat(c) -> str:
+    c = str(c or "").strip()
+    return CAT_LABEL.get(c, c) or "Other"
+
+
+def _money(n: float) -> str:
+    return f"{n:,.0f}".replace(",", " ") + " ฿"
+
+
+async def month_summary(mode: str, y: int, m: int, partial: bool = False) -> str:
+    rows = await sheet_rows()
+    if rows is None:
+        return "⚠️ Could not read the table right now — try #summary later."
+    ym = f"{y:04d}-{m:02d}"
+    live = []
+    for x in rows:
+        if len(x) < 5 or (len(x) > 10 and str(x[10]) == "deleted") or not _row_date(x[0]).startswith(ym):
+            continue
+        try:
+            a = float(str(x[2]).replace(",", "").replace(" ", ""))
+        except Exception:
+            continue
+        if str(x[3] or "THB").upper() not in ("THB", ""):
+            continue
+        live.append({"type": str(x[1]), "amount": a, "cat": _norm_cat(x[4]), "note": str(x[5]) if len(x) > 5 else "",
+                     "tags": str(x[6]) if len(x) > 6 else ""})
+    title = f"📊 {'So far in' if partial else 'Summary for'} {datetime(y, m, 1).strftime('%B %Y')}"
+    out = [title]
+    checks = 0
+    if mode == "djshop":
+        e = [r for r in live if r["type"] == "expense" and r["cat"].lower() == "dj shop"]
+        cash = sum(r["amount"] for r in e if "w_cash" in r["tags"])
+        out += [f"DJ Shop expenses: {_money(sum(r['amount'] for r in e))} ({len(e)} entries)",
+                f"  💳 card {_money(sum(r['amount'] for r in e) - cash)} · 💵 cash {_money(cash)}"]
+        checks = sum("CHECK" in r["note"] for r in e)
+    elif mode == "tshirt":
+        inc = [r for r in live if r["type"] == "income" and r["cat"].lower() == "nita t-shirts"]
+        ref = [r for r in live if r["type"] == "expense" and r["cat"].lower() == "nita t-shirts"]
+        si, sr = sum(r["amount"] for r in inc), sum(r["amount"] for r in ref)
+        out += [f"Sales: {_money(si)} ({len(inc)} entries)"] + ([f"Refunds: −{_money(sr)}", f"Net: {_money(si - sr)}"] if ref else [])
+        checks = sum("CHECK" in r["note"] for r in inc + ref)
+    else:
+        skip = {"dj shop", "nita t-shirts"}
+        e = [r for r in live if r["type"] == "expense" and r["cat"].lower() not in skip]
+        by = {}
+        for r in e:
+            by[r["cat"]] = by.get(r["cat"], 0) + r["amount"]
+        out.append(f"Personal expenses: {_money(sum(by.values()))}")
+        out += [f"  {c}: {_money(v)}" for c, v in sorted(by.items(), key=lambda kv: -kv[1])]
+        cash = sum(r["amount"] for r in e if "w_cash" in r["tags"])
+        out.append(f"  💵 cash {_money(cash)} · 💳 card {_money(sum(by.values()) - cash)}")
+        checks = sum("CHECK" in r["note"] for r in e)
+    if checks:
+        out.append(f"⚠️ {checks} entries marked CHECK — please review them in the app.")
+    if SHEET_LINK:
+        out.append(f"📄 Table: {SHEET_LINK}")
+    return "\n".join(out)
+
+
+async def monthly_loop():
+    """1-го числа после 9:00 по Бангкоку шлём в каждую группу итог прошлого месяца (один раз)."""
+    while True:
+        try:
+            now = datetime.now(TH)
+            if now.day <= 7 and (now.day > 1 or now.hour >= 9):
+                py, pm = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
+                ym = f"{py:04d}-{pm:02d}"
+                for gid, mode in db.execute("select group_id, mode from groups").fetchall():
+                    if db.execute("select 1 from summaries where group_id=? and month=?", (gid, ym)).fetchone():
+                        continue
+                    text = await month_summary(mode, py, pm)
+                    if text.startswith("⚠️ Could not read"):
+                        break  # таблица недоступна — попробуем в следующий раз
+                    if await line_push(gid, text):
+                        db.execute("insert or ignore into summaries values(?,?,?)", (gid, ym, int(time.time()))); db.commit()
+        except Exception:
+            log.exception("monthly loop")
+        await asyncio.sleep(1800)
+
+
+@app.on_event("startup")
+async def _start_loops():
+    asyncio.create_task(monthly_loop())
+
+
 @app.post("/callback")
 async def callback(request: Request):
     body = await request.body()
@@ -979,4 +1268,5 @@ async def callback(request: Request):
 @app.get("/")
 def health():
     return {"bot": "Shop Accountant", "dry_run": DRY_RUN, "group_locked": bool(GROUP_ID),
+            "groups": dict(db.execute("select mode, count(*) from groups group by mode").fetchall()),
             "pending_batches": len(batches)}
