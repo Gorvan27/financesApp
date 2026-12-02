@@ -1124,7 +1124,8 @@ async def process_simple(group, items, reply_token, mode):
     if not any(i["kind"] in ("image", "pdf") for i in items) and \
             not any(HAS_NUM.search(i.get("text", "")) for i in items if i["kind"] == "text"):
         return  # переписка без сумм
-    lines, written = [], []
+    out = []  # (quoteToken, line, written-info|None) — один пузырь на каждую картинку/заметку
+    sheet = None
     for chunk in chunk_units(split_units(items), MAX_ATT_PER_CALL):
         try:
             system = SYSTEM_PERSONAL
@@ -1135,26 +1136,29 @@ async def process_simple(group, items, reply_token, mode):
             res = await analyze(chunk, system, ENTRY_TOOL)
         except Exception as e:
             log.exception("analyze failed")
-            lines.append(f"⚠️ Could not read these messages ({type(e).__name__}). Please re-send.")
+            out.append((None, f"⚠️ Could not read these messages ({type(e).__name__}). Please re-send.", None))
             continue
         for k, e in enumerate(res.get("entries") or []):
             if e.get("amount") in (None, 0):
                 continue
             idx = e.get("source_index") or 0
             src = chunk[idx] if 0 <= idx < len(chunk) else chunk[0]
+            qt = src.get("qt") or next((it.get("qt") for it in chunk if it.get("qt")), None)
             typ = e.get("type") if e.get("type") in ("expense", "income") else "expense"
             order_note = None
             if mode == "tshirt" and typ == "income":
                 if e.get("is_part_payment") or (e.get("order_name") and not e.get("order_total")
                                                  and find_order(group, e["order_name"])):
-                    lines.append(f"ℹ️ {e.get('amount') or ''} ฿ deposit/part payment"
-                                 + (f" for «{e['order_name']}»" if e.get("order_name") else "")
-                                 + " — not recorded: sales are counted by the full order total.")
+                    out.append((qt, f"ℹ️ {e.get('amount') or ''} ฿ deposit/part payment"
+                                + (f" for «{e['order_name']}»" if e.get("order_name") else "")
+                                + " — not recorded: sales are counted by the full order total.", None))
                     continue
                 if e.get("order_total"):
-                    r = apply_order(group, e)
+                    if sheet is None:
+                        sheet = await sheet_rows()
+                    r = apply_order(group, e, sheet)
                     if r is None:
-                        lines.append(f"↺ Order «{e.get('order_name')}» — already recorded")
+                        out.append((qt, f"↺ Order «{e.get('order_name')}» — already in the table", None))
                         continue
                     e["amount"], order_note = r
             if mode == "tshirt":
@@ -1198,18 +1202,32 @@ async def process_simple(group, items, reply_token, mode):
             except Exception as ex:
                 log.exception("write failed"); ok, info = False, f"error {type(ex).__name__}"
             if ok:
-                lines.append(("📝 Would save: " if DRY_RUN else "✓ ") + fmt(p)); written.append(info)
+                out.append((qt, ("📝 Would save: " if DRY_RUN else "✓ ") + fmt(p), info))
             elif info == "dup":
-                lines.append(f"↺ Already saved: {fmt(p)}")
+                out.append((qt, f"↺ Already saved: {fmt(p)}", None))
             else:
-                lines.append(f"⚠️ {fmt(p)} — {info}")
-    if not lines:
+                out.append((qt, f"⚠️ {fmt(p)} — {info}", None))
+    if not out:
         return
-    text = "\n".join(lines) + ("" if DRY_RUN or not written else "\n(mistake? reply \"cancel\" to this message)")
-    ids = await send_many(group, reply_token, [text])
-    if ids and written and not DRY_RUN:
-        db.execute("insert or replace into written values(?,?,?)", (ids[0], json.dumps(written), int(time.time())))
-        db.commit()
+    # пузыри: по одному на исходную картинку (цитатой), максимум 5 в одном ответе — лишнее в последний
+    bubbles = []
+    for qt, line, info in out:
+        b = next((x for x in bubbles if x["qt"] == qt and qt), None)
+        if not b:
+            if len(bubbles) >= 5:
+                b = bubbles[-1]
+            else:
+                b = {"qt": qt, "lines": [], "written": []}; bubbles.append(b)
+        b["lines"].append(line)
+        if info is not None:
+            b["written"].append(info)
+    texts = [("\n".join(b["lines"]) + ("\n(mistake? reply \"cancel\" here)" if b["written"] and not DRY_RUN else ""),
+              b["qt"]) for b in bubbles]
+    ids = await send_many(group, reply_token, texts)
+    for mid, b in zip(ids, bubbles):
+        if mid and b["written"] and not DRY_RUN:
+            db.execute("insert or replace into written values(?,?,?)", (mid, json.dumps(b["written"]), int(time.time())))
+    db.commit()
 
 
 # ════════ заказы футболок: депозит → доплата ════════
@@ -1263,14 +1281,31 @@ def sizes_from_tags(tags: str) -> dict:
 BAD_NAMES = {"", "<unknown>", "unknown", "n/a", "none", "null", "-"}
 
 
-def apply_order(group: str, e: dict):
-    """Бланк → (полная сумма заказа, описание) или None, если такой заказ уже записан."""
+def order_in_sheet(rows, name: str, total: float) -> bool:
+    """Живая строка продажи с этой суммой и именем заказа в описании (удалённые вручную/cancel не считаются)."""
+    if rows is None:
+        return True  # таблица недоступна — лучше не задвоить
+    k = _okey(name)
+    for x in rows:
+        if len(x) < 6 or str(x[1]) != "income" or (len(x) > 10 and str(x[10]) == "deleted"):
+            continue
+        try:
+            a = float(str(x[2]).replace(",", "").replace(" ", ""))
+        except Exception:
+            continue
+        if abs(a - total) < 0.5 and k and k in _okey(x[5]):
+            return True
+    return False
+
+
+def apply_order(group: str, e: dict, rows=None):
+    """Бланк → (полная сумма заказа, описание) или None, если такой заказ уже есть в таблице."""
     total = float(e["order_total"])
     name = (e.get("order_name") or "").strip()
     if _okey(name) in BAD_NAMES:
         name = (e.get("order_items") or "order").strip()
     row = find_order(group, name)
-    if row and abs(row[1] - total) < 0.5:
+    if row and abs(row[1] - total) < 0.5 and order_in_sheet(rows, row[0], total):
         return None
     items = e.get("order_items") or ""
     db.execute("insert or replace into orders values(?,?,?,?,?,?)", (group, name, total, total, items, int(time.time())))
