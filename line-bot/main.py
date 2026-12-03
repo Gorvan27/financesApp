@@ -371,7 +371,7 @@ def photo_for(p: dict, items: list, all_pays: list | None = None) -> str | None:
     idx = p.get("image_index", 0)
     order = [idx] if 0 <= idx < len(items) else []
     ctx = [i for i in (p.get("context_indexes") or []) if 0 <= i < len(items) and i != idx]
-    if not ctx:  # модель не связала — берём весь контекст пачки, кроме чужих слипов
+    if not ctx and not p.get("_strict_photo"):  # модель не связала — берём весь контекст пачки, кроме чужих слипов
         slips = {q.get("image_index") for q in (all_pays or [])}
         ctx = [i for i, it in enumerate(items) if i not in slips and i != idx
                and it.get("kind") in ("image", "pdf")]
@@ -1069,6 +1069,11 @@ SYSTEM_TSHIRT = """Ты ведёшь учёт ПРОДАЖ магазина фу
   wallet="card", amount — сумма перевода (не остаток «คงเหลือ»), ref — номер операции.
 • Возврат клиенту («-500 refund», «возврат», «คืนเงิน», «โอนคืน») → type="expense", refund=true.
 • Число без знака в контексте продажи — это продажа (+).
+• КАЖДЫЙ слип/скриншот оплаты — ОТДЕЛЬНАЯ запись, даже если их несколько подряд. Заметка «+400»
+  рядом со слипом на 400 — это та же оплата (одна запись, source_index = слип), а не вторая.
+  Скриншоты переписки без суммы — контекст, не запись. Не объединяй разные слипы в одну сумму.
+• context_indexes — ТОЛЬКО картинки именно этой продажи (её бланк, дизайн, переписка). Чужие слипы
+  и бланки других заказов туда не клади.
 • wallet: "cash" по умолчанию для заметок; "card" для слипов.
 • date: со слипа (буддийский год −543), у заметки — null. source_index — номер вложения/подписи.
 • Болтовня и вопросы без суммы — не записи. Ничего нет — пустой entries.
@@ -1119,6 +1124,13 @@ ENTRY_TOOL = {
 HAS_NUM = re.compile(r"\d")
 
 
+def nearest_image(chunk: list, idx: int) -> int:
+    """Картинка, к которой относится заметка «+400»: ближайшая ДО неё, иначе ближайшая после; -1 — нет."""
+    before = [j for j in range(min(idx, len(chunk)) - 1, -1, -1) if chunk[j].get("kind") in ("image", "pdf")]
+    after = [j for j in range(idx + 1, len(chunk)) if chunk[j].get("kind") in ("image", "pdf")]
+    return (before or after or [-1])[0]
+
+
 async def process_simple(group, items, reply_token, mode):
     """Личные траты и продажи футболок: заметки, чеки, слипы → записи сразу, сомнительное с ⚠️ CHECK."""
     if not any(i["kind"] in ("image", "pdf") for i in items) and \
@@ -1138,10 +1150,12 @@ async def process_simple(group, items, reply_token, mode):
             log.exception("analyze failed")
             out.append((None, f"⚠️ Could not read these messages ({type(e).__name__}). Please re-send.", None))
             continue
+        srcs = {x.get("source_index") for x in (res.get("entries") or [])}
         for k, e in enumerate(res.get("entries") or []):
             if e.get("amount") in (None, 0):
                 continue
             idx = e.get("source_index") or 0
+            e["context_indexes"] = [c for c in (e.get("context_indexes") or []) if c not in srcs]  # чужие слипы — не наше фото
             src = chunk[idx] if 0 <= idx < len(chunk) else chunk[0]
             qt = src.get("qt") or next((it.get("qt") for it in chunk if it.get("qt")), None)
             typ = e.get("type") if e.get("type") in ("expense", "income") else "expense"
@@ -1169,8 +1183,8 @@ async def process_simple(group, items, reply_token, mode):
                     cat = "other" if typ == "expense" else "gift"
             p = {"amount": abs(float(e["amount"])), "date": e.get("date"), "description": (e.get("description") or "").strip(),
                  "ref": clean_ref(e.get("ref")), "wallet": "w_card" if e.get("wallet") == "card" else "w_cash",
-                 "image_index": idx if src.get("kind") in ("image", "pdf") else
-                 next((j for j, it in enumerate(chunk) if it.get("kind") in ("image", "pdf")), 0),
+                 "image_index": idx if src.get("kind") in ("image", "pdf") else nearest_image(chunk, idx),
+                 "_strict_photo": True,
                  "context_indexes": [i for i in (e.get("context_indexes") or []) if isinstance(i, int)], "_type": typ, "_cat": cat, "refund": bool(e.get("refund"))}
             check = None
             if not p["date"]:
