@@ -1089,8 +1089,11 @@ SYSTEM_TSHIRT = """Ты ведёшь учёт ПРОДАЖ магазина фу
   контекст этого заказа (context_indexes), не отдельные записи. Несколько бланков = несколько заказов.
 • sizes заполняй ВСЕГДА, когда размеры известны — и из бланка, и из заметки («+600 L2 XL2»).
 • Депозит / предоплата / доплата / остаток по заказу («+1000 มัดจำ», «+1550 สท.นะ», «deposit»,
-  слип с именем клиента из списка уже записанных заказов ниже) — НЕ записывай: продажа уже учтена
-  или будет учтена бланком. Верни такую запись с order_name ТОЧНО как в списке и is_part_payment=true."""
+  слип, подписанный именем заказа из списка ниже) — НЕ записывай: продажа уже учтена или будет учтена
+  бланком. Верни такую запись с order_name ТОЧНО как в списке и is_part_payment=true.
+• Связывай оплату с заказом из списка ТОЛЬКО если название заказа или слово «มัดจำ / deposit /
+  доплата» реально написано в подписи или на картинке. Слип без такого указания — НОВАЯ продажа
+  (order_name = null, is_part_payment = false), даже если сумма похожа на остаток какого-то заказа."""
 
 ENTRY_TOOL = {
     "name": "record_entries",
@@ -1122,6 +1125,20 @@ ENTRY_TOOL = {
         "required": ["entries"]},
 }
 HAS_NUM = re.compile(r"\d")
+
+
+PART_WORDS = ("มัดจำ", "ค่ามัดจำ", "จ่ายเพิ่ม", "ส่วนที่เหลือ", "ยอดคงเหลือ", "โอนเพิ่ม", "deposit", "balance",
+              "remaining", "rest", "part payment", "депозит", "предоплат", "доплат", "остаток")
+
+
+def part_payment_confirmed(chunk: list, name: str | None) -> bool:
+    """Депозит/доплату не записываем ТОЛЬКО если это сказано словами в подписи: слово «มัดจำ/deposit/доплата…»
+    или название заказа. Догадка модели по картинке не считается — иначе обычная продажа пропадает."""
+    text = " ".join(it.get("text", "") for it in chunk if it.get("kind") == "text").lower()
+    if any(w in text for w in PART_WORDS):
+        return True
+    k = _okey(name or "")
+    return bool(k) and k in _okey(text)
 
 
 def nearest_image(chunk: list, idx: int) -> int:
@@ -1161,8 +1178,9 @@ async def process_simple(group, items, reply_token, mode):
             typ = e.get("type") if e.get("type") in ("expense", "income") else "expense"
             order_note = None
             if mode == "tshirt" and typ == "income":
-                if e.get("is_part_payment") or (e.get("order_name") and not e.get("order_total")
-                                                 and find_order(group, e["order_name"])):
+                if (e.get("is_part_payment") or (e.get("order_name") and not e.get("order_total")
+                                                  and find_order(group, e["order_name"]))) \
+                        and part_payment_confirmed(chunk, e.get("order_name")):
                     out.append((qt, f"ℹ️ {e.get('amount') or ''} ฿ deposit/part payment"
                                 + (f" for «{e['order_name']}»" if e.get("order_name") else "")
                                 + " — not recorded: sales are counted by the full order total.", None))
