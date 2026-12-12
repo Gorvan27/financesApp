@@ -202,6 +202,10 @@ SYSTEM = f"""Ты бухгалтер магазина DJ Shop (Паттайя, �
   Название банка или способа оплаты (PromptPay, KBIZ) — НЕ описание. Не выдумывай товар.
   Если ничего не известно — пустая строка.
 - context_indexes — номера вложений-контекста, которые относятся к этой оплате.
+- ЗАРПЛАТА / КОМИССИЯ сотрудникам: подпись или บันทึกช่วยจำ на слипе «เงินเดือน», «ค่าแรง», «ค่าจ้าง»,
+  «ค่าคอม», «คอมมิชชั่น», «โบนัส», «เบิกล่วงหน้า», «salary», «wage», «commission», «bonus», «advance»,
+  «зарплата», «комиссия», «аванс» → description по-английски «Salary <имя>» / «Commission <имя>» /
+  «Salary advance <имя>» (имя — из подписи или получателя на слипе).
 - ВОЗВРАТ КЛИЕНТУ — это ОПЛАТА, записывай её (не в ignored!): слип перевода частному лицу, а в
   подписи или переписке «คืนเงิน», «โอนคืน», «ส่งผิด», «ลูกค้าโอนเกิน», «refund», «возврат»,
   «ยกเลิกออเดอร์» и т.п. → refund=true, source="bank_slip", amount со слипа,
@@ -482,7 +486,7 @@ def fmt(p: dict) -> str:
         pass
     desc = p.get("description") or "no description"
     w = "💵 Cash" if p.get("wallet") == "w_cash" else "💳 Card"
-    sign = "+" if p.get("_type") == "income" else ""
+    sign = "+" if p.get("_type") == "income" else "💼 " if is_salary(p) else ""
     cat = f" · {CAT_LABEL.get(p['_cat'], p['_cat'])}" if p.get("_cat") and MODE.get() == "personal" else ""
     return f"{sign}{amt} ฿ · {desc}{cat} · {d} · {w}"
 
@@ -504,7 +508,7 @@ async def write(p: dict, items: list, all_pays: list | None = None) -> tuple[boo
     tx = {"id": txid, "type": p.get("_type") or "expense", "amount": round(float(p["amount"]), 2), "cat": p.get("_cat") or CATEGORY,
           "note": ("'" if re.match(r"[=+\-@]", p.get("description") or "") else "") + (p.get("description") or ""),
           "date": p["date"], "cur": "THB",
-          "tags": "line," + ("check," if p.get("_check") else "") + ("sizes:" + "/".join(f"{k}={v}" for k, v in p["_sizes"].items()) + "," if p.get("_sizes") else "") + ("refund," if p.get("refund") else "") + "wallet:" + (p.get("wallet") or "w_card"), "walletId": p.get("wallet") or "w_card", "createdAt": datetime.now(timezone.utc).isoformat(), "hasReceipt": bool(items)}
+          "tags": "line," + ("check," if p.get("_check") else "") + ("sizes:" + "/".join(f"{k}={v}" for k, v in p["_sizes"].items()) + "," if p.get("_sizes") else "") + ("refund," if p.get("refund") else "") + ("salary," if is_salary(p) else "") + "wallet:" + (p.get("wallet") or "w_card"), "walletId": p.get("wallet") or "w_card", "createdAt": datetime.now(timezone.utc).isoformat(), "hasReceipt": bool(items)}
     ph = photo_for(p, items, all_pays)
     if ph:
         tx["photo"] = ph
@@ -597,6 +601,14 @@ def find_date(line: str, ts_ms: int | None):
             if today - timedelta(days=400) <= cand <= today + timedelta(days=1):
                 return cand.isoformat(), line[:m.start()] + " " + line[m.end():]
     return None, line
+
+
+SALARY_RE = re.compile(r"salar|wage|payroll|commis|comission|bonus|advance|зарплат|з/п|комисси|аванс|премия|"
+                       r"เงินเดือน|ค่าแรง|ค่าจ้าง|ค่าคอม|คอมมิช|คอมมิสชั่น|โบนัส|เบิกล่วงหน้า", re.I)
+
+
+def is_salary(p: dict) -> bool:
+    return bool(SALARY_RE.search(" ".join(str(p.get(k) or "") for k in ("description", "raw", "caption"))))
 
 
 ADD_RE = re.compile(r"#(?:add|เพิ่ม|запись|добавить)\b", re.I)
@@ -1466,7 +1478,9 @@ async def month_summary(mode: str, y: int, m: int, partial: bool = False, group:
     if mode == "djshop":
         e = [r for r in live if r["type"] == "expense" and r["cat"].lower() == "dj shop"]
         cash = sum(r["amount"] for r in e if "w_cash" in r["tags"])
+        sal = [r for r in e if "salary" in r["tags"] or SALARY_RE.search(r["note"])]
         out += [f"DJ Shop expenses: {_money(sum(r['amount'] for r in e))} ({len(e)} entries)",
+                f"  💼 salary & commission {_money(sum(r['amount'] for r in sal))} ({len(sal)}) · other {_money(sum(r['amount'] for r in e) - sum(r['amount'] for r in sal))}",
                 f"  💳 card {_money(sum(r['amount'] for r in e) - cash)} · 💵 cash {_money(cash)}"]
         checks = sum("CHECK" in r["note"] for r in e)
     elif mode == "tshirt":
