@@ -545,13 +545,83 @@ CUR_RE = re.compile(r"thb|baht|bath|бат\w*|б\.|บาท|฿", re.I)
 NUM_RE = re.compile(r"(?<![\w.])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])-?\d+(?:\.\d+)?")
 
 
+# ── дата в тексте (запись задним числом): 051226, 05/12/26, 5.12.2026, 5 Dec, 5 December, 5 дек, 5 ธ.ค. 69, вчера ──
+MONTHS = {}
+for i, names in enumerate([
+        "jan january янв январ ม.ค มกรา", "feb february фев феврал ก.พ กุมภา", "mar march мар март มี.ค มีนา",
+        "apr april апр апрел เม.ย เมษา", "may мая май พ.ค พฤษภา", "jun june июн มิ.ย มิถุนา",
+        "jul july июл ก.ค กรกฎา", "aug august авг август ส.ค สิงหา", "sep sept september сен сентябр ก.ย กันยา",
+        "oct october окт октябр ต.ค ตุลา", "nov november ноя ноябр พ.ย พฤศจิกา", "dec december дек декабр ธ.ค ธันวา"], 1):
+    for n in names.split():
+        MONTHS[n] = i
+_MON_ALT = "|".join(sorted((re.escape(k) for k in MONTHS), key=len, reverse=True))
+DATE_TEXT_RE = re.compile(r"(?<!\d)(\d{1,2})\s*(?:-|\s)?\s*(" + _MON_ALT + r")[\w.]*\.?(?:\s*,?\s*(\d{2,4}))?(?!\d)", re.I)
+DATE_NUM_RE = re.compile(r"(?<![\d.,])(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?(?![\d.,])")
+DATE_6_RE = re.compile(r"(?<![\d.,-])(\d{2})(\d{2})(\d{2})(?![\d.,])")
+DATE_REL_RE = re.compile(r"\b(вчера|позавчера|yesterday|сегодня|today)\b|เมื่อวานซืน|เมื่อวาน|วันนี้", re.I)
+
+
+def _year(y: str | None, today) -> int | None:
+    if not y:
+        return None
+    y = int(y)
+    if y < 100:
+        y = y + 2500 - 543 if y >= 50 else 2000 + y   # 69 → 2569 พ.ศ. → 2026; 26 → 2026
+    elif y > 2400:
+        y -= 543
+    return y
+
+
+def find_date(line: str, ts_ms: int | None):
+    """→ (YYYY-MM-DD | None, строка без даты). Без года — ближайшая прошедшая такая дата."""
+    today = datetime.fromtimestamp((ts_ms or time.time() * 1000) / 1000, tz=timezone(timedelta(hours=7))).date()
+    m = DATE_REL_RE.search(line)
+    if m:
+        w = m.group(0).lower()
+        back = 2 if w in ("позавчера", "เมื่อวานซืน") else 1 if w in ("вчера", "yesterday", "เมื่อวาน") else 0
+        return (today - timedelta(days=back)).isoformat(), line[:m.start()] + " " + line[m.end():]
+    for rx, kind in ((DATE_TEXT_RE, "t"), (DATE_NUM_RE, "n"), (DATE_6_RE, "6")):
+        for m in rx.finditer(line):
+            try:
+                if kind == "t":
+                    d, mo, y = int(m.group(1)), MONTHS[next(k for k in sorted(MONTHS, key=len, reverse=True)
+                                                           if m.group(2).lower().startswith(k))], m.group(3)
+                else:
+                    d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
+                yy = _year(y, today)
+                cand = datetime(yy or today.year, mo, d).date()
+                if not yy and cand > today + timedelta(days=1):
+                    cand = cand.replace(year=cand.year - 1)
+            except Exception:
+                continue
+            if today - timedelta(days=400) <= cand <= today + timedelta(days=1):
+                return cand.isoformat(), line[:m.start()] + " " + line[m.end():]
+    return None, line
+
+
+ADD_RE = re.compile(r"#(?:add|เพิ่ม|запись|добавить)\b", re.I)
+CARD_RE = re.compile(r"\b(card|transfer|перевод\w*|карт\w*)\b|โอน|บัตร", re.I)
+
+
 def parse_cash_note(text: str, ts_ms: int | None) -> list:
-    """Строки с суммой из сообщения, где есть пометка «наличные». Без пометки — не трата."""
-    if not text or not CASH_RE.search(text):
+    """Ручные записи: строка с «cash/нал/เงินสด», или начинается с «-» (−43500 зарплата Ann 05/12),
+    или с #add. Дата в строке (любой формат) → запись задним числом. Без такой пометки — переписка, не трата."""
+    if not text:
         return []
+    explicit = bool(CASH_RE.search(text) or ADD_RE.search(text))
     sent = datetime.fromtimestamp((ts_ms or time.time() * 1000) / 1000, tz=timezone(timedelta(hours=7)))
     out = []
     for line in text.splitlines():
+        manual = bool(re.match(r"\s*[-−–]\s*\d", line))
+        if not (explicit or manual):
+            continue
+        cash_line = bool(CASH_RE.search(line)) or (bool(CASH_RE.search(text)) and not manual)
+        line = ADD_RE.sub(" ", line)
+        bdate, rest = find_date(line, ts_ms)
+        if bdate and not any(abs(float(m.group().replace(",", ""))) >= 1 for m in NUM_RE.finditer(rest)):
+            bdate = None          # «12.10» без другой суммы — это сумма, не дата
+        else:
+            line = rest
         nums = [m for m in NUM_RE.finditer(line) if abs(float(m.group().replace(",", ""))) >= 1]
         if not nums:
             continue
@@ -563,11 +633,12 @@ def parse_cash_note(text: str, ts_ms: int | None) -> list:
         m = nums[0]
         amount = abs(float(m.group().replace(",", "")))
         desc = line[:m.start()] + " " + line[m.end():]
-        desc = CASH_RE.sub(" ", CUR_RE.sub(" ", desc))
+        wallet = "w_cash" if cash_line else "w_card"
+        desc = CASH_RE.sub(" ", CUR_RE.sub(" ", CARD_RE.sub(" ", desc)))
         desc = re.sub(r"[()\[\],:;+\-–—=/]+", " ", desc)
-        desc = re.sub(r"\s+", " ", desc).strip()
-        out.append({"amount": amount, "date": sent.strftime("%Y-%m-%d"), "description": desc[:1].upper() + desc[1:],
-                    "wallet": "w_cash", "raw": line.strip()})
+        desc = re.sub(r"\s+", " ", desc).strip() or "DJ Shop"
+        out.append({"amount": amount, "date": bdate or sent.strftime("%Y-%m-%d"), "description": desc[:1].upper() + desc[1:],
+                    "wallet": wallet, "raw": line.strip(), "_backdated": bool(bdate)})
     return out
 
 
@@ -1014,8 +1085,10 @@ async def setup_group(ev, group, arg):
         await line_reply(ev["replyToken"], f"⛔ Limit of {MAX_GROUPS} groups reached — this group is not connected.")
         return
     db.execute("insert or replace into groups values(?,?,?)", (group, mode, int(time.time()))); db.commit()
-    tips = {"djshop": "Send bank slips / PDFs — I save them as DJ Shop expenses.",
+    tips = {"djshop": "Send bank slips / PDFs — I save them as DJ Shop expenses. No slip: «-6940 salary Ann 05/12» "
+                      "(add «cash» if paid in cash).",
             "personal": "Write like «-155 7-Eleven milk, bread» or «-50 -60 -180 total: 290», or send receipt photos / slips. "
+                        "Past date: add it anywhere — «-300 taxi 05/12», «5 Dec», «051226». "
                         "Cash by default. Category: Food, Transport, Shopping… (any language).",
             "tshirt": "Send order sheets (ใบสั่งซื้อ) with designs — I record the FULL order total and sizes. "
                       "Deposits are not recorded. Sale without a sheet: «+600 L2 XL2». Refund: «-500 refund». #orders — list."}
@@ -1205,6 +1278,10 @@ async def process_simple(group, items, reply_token, mode):
                  "_strict_photo": True,
                  "context_indexes": [i for i in (e.get("context_indexes") or []) if isinstance(i, int)], "_type": typ, "_cat": cat, "refund": bool(e.get("refund"))}
             check = None
+            if src.get("kind") == "text":   # дата, написанная в заметке (задним числом), главнее догадки модели
+                td, _ = find_date(src.get("text", ""), src.get("ts"))
+                if td:
+                    p["date"] = td
             if not p["date"]:
                 p["date"] = msg_date([src]) or datetime.now(TH).strftime("%Y-%m-%d")
             elif date_suspicious(p, [src]):
