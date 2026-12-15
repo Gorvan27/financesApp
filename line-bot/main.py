@@ -39,6 +39,7 @@ db.execute("create table if not exists written(msg_id text primary key, tx_id te
 db.execute("create table if not exists groups(group_id text primary key, mode text, ts integer)")
 db.execute("create table if not exists orders(group_id text, name text, total real, paid real, items text, ts integer, primary key(group_id, name))")
 db.execute("create table if not exists retry(id integer primary key autoincrement, group_id text, mode text, items text, ts integer, tries integer default 0)")
+db.execute("create table if not exists usage(day text primary key, calls integer, inp integer, outp integer)")
 db.execute("create table if not exists summaries(group_id text, month text, ts integer, primary key(group_id, month))")
 if GROUP_ID:  # группа из старой настройки — DJ Shop
     db.execute("insert or ignore into groups values(?,?,?)", (GROUP_ID, "djshop", int(time.time())))
@@ -122,9 +123,22 @@ async def line_reply(token: str, text: str) -> str | None:
 
 
 # ════════ файлы ════════
-def to_jpeg(data: bytes, max_side=1400, q=80) -> bytes:
-    im = Image.open(io.BytesIO(data)).convert("RGB")
+IMG_MAX_PX = int(os.environ.get("IMG_MAX_PX", "850000"))   # ≈1130 токенов на картинку (токены ≈ ш×в/750)
+
+
+def fit(im, max_side=1400):
+    """Длинная сторона ≤1400 И площадь ≤ IMG_MAX_PX: длинный чек остаётся высоким и читаемым,
+    а большой скрин/фото ужимается до ~0.85 Мп — текст слипа читается так же, токенов меньше."""
     im.thumbnail((max_side, max_side))
+    px = im.width * im.height
+    if px > IMG_MAX_PX:
+        k = (IMG_MAX_PX / px) ** 0.5
+        im = im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))), Image.LANCZOS)
+    return im
+
+
+def to_jpeg(data: bytes, max_side=1400, q=80) -> bytes:
+    im = fit(Image.open(io.BytesIO(data)).convert("RGB"), max_side)
     out = io.BytesIO(); im.save(out, "JPEG", quality=q)
     return out.getvalue()
 
@@ -134,7 +148,7 @@ def pdf_first_page_jpeg(data: bytes) -> bytes | None:
         import pypdfium2 as pdfium
         page = pdfium.PdfDocument(data)[0]
         img = page.render(scale=2).to_pil().convert("RGB")
-        out = io.BytesIO(); img.thumbnail((1400, 1400)); img.save(out, "JPEG", quality=80)
+        out = io.BytesIO(); img = fit(img); img.save(out, "JPEG", quality=80)
         return out.getvalue()
     except Exception as e:
         log.warning("pdf render failed: %s", e)
@@ -257,6 +271,49 @@ def short(t: str, n: int = 140) -> str:
     return t if len(t) <= n else t[:n].rsplit(" ", 1)[0] + "…"
 
 
+def pdf_text(it) -> str | None:
+    """Текст PDF, если в нём ≥2 страниц и есть текстовый слой; иначе None (тогда шлём PDF целиком)."""
+    if "_text" in it:
+        return it["_text"]
+    it["_text"] = None
+    try:
+        import pypdfium2 as pdfium
+        doc = pdfium.PdfDocument(it["raw"])
+        if len(doc) >= 2:
+            t = "\n".join(f"--- page {n + 1} ---\n" + doc[n].get_textpage().get_text_range() for n in range(min(len(doc), 20)))
+            if len(re.sub(r"\s", "", t)) >= 300 and re.search(r"\d", t):
+                it["_text"] = t[:15000]
+    except Exception as e:
+        log.warning("pdf text failed: %s", e)
+    return it["_text"]
+
+
+PRICE_IN = float(os.environ.get("PRICE_IN", "1"))     # $ за 1M входных токенов (Haiku 4.5)
+PRICE_OUT = float(os.environ.get("PRICE_OUT", "5"))   # $ за 1M выходных
+
+
+def count_usage(u: dict):
+    try:
+        day = datetime.now(TH).strftime("%Y-%m-%d")
+        inp, outp = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
+        db.execute("insert into usage values(?,1,?,?) on conflict(day) do update set calls=calls+1, inp=inp+?, outp=outp+?",
+                   (day, inp, outp, inp, outp))
+        db.commit()
+        log.info("tokens in=%d out=%d", inp, outp)
+    except Exception:
+        log.warning("usage count failed")
+
+
+def usage_report() -> str:
+    now = datetime.now(TH)
+    def agg(where, arg):
+        c, i, o = db.execute(f"select coalesce(sum(calls),0), coalesce(sum(inp),0), coalesce(sum(outp),0) from usage where {where}", (arg,)).fetchone()
+        return f"{c} AI calls · {i / 1000:.0f}k in / {o / 1000:.0f}k out tokens · ≈${(i * PRICE_IN + o * PRICE_OUT) / 1e6:.3f}"
+    return ("📊 AI usage (all groups)\nToday: " + agg("day=?", now.strftime("%Y-%m-%d"))
+            + "\nThis month: " + agg("day like ?", now.strftime("%Y-%m") + "%")
+            + "\n(text notes like «-70 kebab» are parsed without AI — free)")
+
+
 async def analyze(items: list, system: str | None = None, tool: dict | None = None) -> dict:
     content = []
     for i, it in enumerate(items):
@@ -264,6 +321,12 @@ async def analyze(items: list, system: str | None = None, tool: dict | None = No
             content.append({"type": "text", "text": f"[вложение {i}: изображение]"})
             content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                         "data": base64.b64encode(it["jpeg"]).decode()}})
+        elif it["kind"] == "pdf" and (txt := pdf_text(it)) and it.get("preview"):
+            # многостраничный PDF с текстом: 1-я страница картинкой + текст всех страниц (а не каждая страница картинкой)
+            content.append({"type": "text", "text": f"[вложение {i}: PDF {it.get('name','')} — первая страница картинкой, ниже текст всех страниц]"})
+            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                        "data": base64.b64encode(it["preview"]).decode()}})
+            content.append({"type": "text", "text": txt})
         elif it["kind"] == "pdf":
             content.append({"type": "text", "text": f"[вложение {i}: PDF {it.get('name','')}]"})
             content.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
@@ -277,6 +340,7 @@ async def analyze(items: list, system: str | None = None, tool: dict | None = No
                                "tools": [tool or TOOL], "tool_choice": {"type": "tool", "name": (tool or TOOL)["name"]},
                                "messages": [{"role": "user", "content": content}]})
         r.raise_for_status()
+        count_usage(r.json().get("usage") or {})
         for block in r.json()["content"]:
             if block.get("type") == "tool_use":
                 return block["input"]
@@ -593,6 +657,8 @@ def find_date(line: str, ts_ms: int | None):
                                                            if m.group(2).lower().startswith(k))], m.group(3)
                 else:
                     d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
+                    if kind == "n" and d == 7 and mo == 11 and not y:
+                        continue   # «7-11», «7.11» без года — это магазин 7-Eleven, не 7 ноября
                 yy = _year(y, today)
                 cand = datetime(yy or today.year, mo, d).date()
                 if not yy and cand > today + timedelta(days=1):
@@ -1059,6 +1125,9 @@ async def handle_event(ev):
         if n:
             asyncio.create_task(run_retries(group))
         return
+    if t == "text" and m.get("text", "").strip().lower().replace(" ", "") in ("#usage", "#tokens", "#токены", "#расход", "#โทเคน"):
+        await line_reply(ev["replyToken"], usage_report())
+        return
     if t == "text" and m.get("text", "").strip().lower().replace(" ", "") in ("#summary", "#итог", "#สรุป", "summary"):
         now = datetime.now(TH)
         await line_reply(ev["replyToken"], await month_summary(mode, now.year, now.month, partial=True, group=group))
@@ -1245,12 +1314,93 @@ def nearest_image(chunk: list, idx: int) -> int:
     return (before or after or [-1])[0]
 
 
+# ── личные заметки без AI: «-70thb kebab», «-117 711 food», «-250 Grab» — если категория однозначна ──
+_W = lambda *ws: re.compile(r"(?<!\w)(?:" + "|".join(ws) + r")", re.I)
+QUICK_CATS = {
+    "food": _W(r"7-?11", r"7\.11", r"7-?eleven", r"seven", "food", "кафе", "cafe", "café", "coffee", "кофе", "restaurant",
+               "ресторан", "makro", "lotus", r"big ?c", "kebab", "кебаб", "еда", "продукт", "grocer", "market", "рынок",
+               "lunch", "dinner", "breakfast", "обед", "ужин", "завтрак", "pizza", "пицц", "burger", "sushi", "суши",
+               "bakery", "пекарн", "familymart", "family mart", "tops", "foodland", "อาหาร", "ข้าว", "กาแฟ", "ร้านอาหาร", "เซเว่น"),
+    "transport": _W("grab", "bolt", "taxi", "такси", "бензин", "petrol", "fuel", "parking", "парковк", "bike", "байк", "scooter", "мото", "baht ?bus", "bts", "mrt",
+                    "น้ำมัน", "แท็กซี่", "ที่จอดรถ"),
+    "health": _W("pharmacy", "аптек", "doctor", "врач", "hospital", "больниц", "clinic", "клиник", "dentist", "стоматолог",
+                 "ร้านยา", "โรงพยาบาล", "คลินิก", "หมอ"),
+    "housing": _W("rent", "аренд", "electricity", "электричеств", "свет за", "internet", "интернет", "condo", "кондо",
+                  "ค่าไฟ", "ค่าน้ำ", "ค่าเช่า", "ค่าเน็ต"),
+    "Beaty": _W("salon", "салон", "haircut", "стрижк", "barber", "барбер", "manicure", "маникюр", "nails", "cosmetic", "космет",
+                "ตัดผม", "ทำเล็บ"),
+    "entertainment": _W("cinema", "кино", r"bar\b", r"бар\b", r"club\b", r"клуб\b", "netflix", "spotify", "youtube"),
+    "shopping": _W("socks", "носки", "clothes", "одежд", "shoes", "обув", "t-shirt", "футболк", "uniqlo", "ikea", "homepro",
+                   "ถุงเท้า", "เสื้อผ้า", "รองเท้า"),
+    "Traveling": _W("hotel", "отель", "гостиниц", "flight", "авиабилет", "airbnb", "agoda", "โรงแรม"),
+}
+QUICK_LINE = re.compile(r"^\s*[-−–]\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?\s*(?:thb|baht|bath|бат\w*|б\.|บาท|฿)?\s+"
+                        r"((?:7[-.]?11|7-?eleven|\D){2,80})$", re.I)   # в описании цифры только как «7-11»
+QUICK_STOP = re.compile(r"total|итог|всего|รวม|\+|refund|возврат|คืนเงิน|\?|family|семь|мам|пап|mom|dad|ครอบครัว|"
+                        r"business|бизнес|для работы|work|работ|shop|магазин|салон|trip|поездк|travel", re.I)  # спорное → AI
+
+
+def quick_note(text: str, ts_ms) -> list | None:
+    """Простая заметка → записи без AI. Любое сомнение (несколько чисел, total, «+», неясная
+    категория, ≥2 категорий) → None, и заметку читает AI как раньше. Точность важнее экономии."""
+    lines = [l for l in (text or "").splitlines() if l.strip()]
+    if not lines or len(lines) > 3 or QUICK_STOP.search(text):
+        return None
+    out = []
+    for line in lines:
+        bdate, rest = find_date(line, ts_ms)
+        if bdate:
+            line = rest
+        m = QUICK_LINE.match(line)
+        if not m:
+            return None
+        desc = re.sub(r"\s+", " ", m.group(2)).strip(" -–—:,.")
+        if len(re.sub(r"\W", "", desc)) < 2:
+            return None
+        cats = {c for c, rx in QUICK_CATS.items() if rx.search(desc)}
+        if len(cats) != 1:
+            return None
+        amount = float(re.match(r"\s*[-−–]\s*([\d,]+(?:\.\d{1,2})?)", line).group(1).replace(",", ""))
+        if amount <= 0:
+            return None
+        desc = CASH_RE.sub(" ", CARD_RE.sub(" ", desc)).strip() or desc
+        out.append({"amount": amount, "date": bdate, "description": desc[:1].upper() + desc[1:],
+                    "wallet": "w_card" if CARD_RE.search(line) else "w_cash", "_cat": cats.pop()})
+    return out
+
+
+async def quick_personal(group, items) -> tuple[list, list]:
+    """Возвращает (готовые ответы, элементы для AI). Только пачки без картинок/PDF."""
+    if any(i["kind"] in ("image", "pdf") for i in items):
+        return [], items
+    out, rest = [], []
+    for it in items:
+        notes = quick_note(it.get("text", ""), it.get("ts")) if it["kind"] == "text" else None
+        if not notes:
+            rest.append(it); continue
+        for k, n in enumerate(notes):
+            p = {**n, "ref": None, "_type": "expense", "_txid": f"line_t{it['msg_id']}_{k}", "refund": False}
+            p["date"] = p["date"] or msg_date([it]) or datetime.now(TH).strftime("%Y-%m-%d")
+            try:
+                ok, info = await write(p, [], None)
+            except Exception as ex:
+                log.exception("write failed"); ok, info = False, f"error {type(ex).__name__}"
+            line = (("📝 Would save: " if DRY_RUN else "✓ ") + fmt(p)) if ok else \
+                (f"↺ Already saved: {fmt(p)}" if info == "dup" else f"⚠️ {fmt(p)} — {info}")
+            out.append((it.get("qt"), line, info if ok else None))
+    log.info("quick notes: %d without AI, %d to AI", len(out), len(rest))
+    return out, rest
+
+
 async def process_simple(group, items, reply_token, mode):
     """Личные траты и продажи футболок: заметки, чеки, слипы → записи сразу, сомнительное с ⚠️ CHECK."""
     if not any(i["kind"] in ("image", "pdf") for i in items) and \
             not any(HAS_NUM.search(i.get("text", "")) for i in items if i["kind"] == "text"):
         return  # переписка без сумм
     out = []  # (quoteToken, line, written-info|None) — один пузырь на каждую картинку/заметку
+    if mode == "personal":
+        out, items = await quick_personal(group, items)
+        items = [i for i in items if i["kind"] != "text" or HAS_NUM.search(i.get("text", ""))]             if not any(i["kind"] in ("image", "pdf") for i in items) else items
     sheet = None
     for chunk in chunk_units(split_units(items), MAX_ATT_PER_CALL):
         try:
