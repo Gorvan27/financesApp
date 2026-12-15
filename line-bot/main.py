@@ -38,6 +38,7 @@ db.execute("create table if not exists pending(msg_id text primary key, payload 
 db.execute("create table if not exists written(msg_id text primary key, tx_id text, ts integer)")
 db.execute("create table if not exists groups(group_id text primary key, mode text, ts integer)")
 db.execute("create table if not exists orders(group_id text, name text, total real, paid real, items text, ts integer, primary key(group_id, name))")
+db.execute("create table if not exists retry(id integer primary key autoincrement, group_id text, mode text, items text, ts integer, tries integer default 0)")
 db.execute("create table if not exists summaries(group_id text, month text, ts integer, primary key(group_id, month))")
 if GROUP_ID:  # группа из старой настройки — DJ Shop
     db.execute("insert or ignore into groups values(?,?,?)", (GROUP_ID, "djshop", int(time.time())))
@@ -736,9 +737,14 @@ async def process_batch(key):
     b = batches.pop(key, None)
     if not b:
         return
+    await run_batch(key, b, MODE.get())
+
+
+async def run_batch(key, b, mode):
+    MODE.set(mode)
     group, all_items = key[0], b["items"]
-    if MODE.get() in ("personal", "tshirt"):
-        await process_simple(group, all_items, b.get("reply"), MODE.get())
+    if mode in ("personal", "tshirt"):
+        await process_simple(group, all_items, b.get("reply"), mode)
         return
     if not any(i["kind"] in ("image", "pdf") for i in all_items):
         # без вложений: пишем только явные записи наличными («Wood 1200 cash»), остальное — переписка
@@ -769,8 +775,7 @@ async def process_batch(key):
             res = await analyze(items)
         except Exception as e:
             log.exception("analyze failed")
-            lines.append(f"⚠️ Could not read {sum(i['kind'] in ('image','pdf') for i in items)} attachment(s) "
-                         f"({type(e).__name__}). Please re-send them.")
+            lines.append(retry_later(group, items, e))
             continue
         pays = res.get("payments") or []
         if not pays:
@@ -841,6 +846,7 @@ async def process_batch(key):
                 lines.append(f"↺ Already saved: {fmt(p)}")
             else:
                 lines.append(f"⚠️ {fmt(p)} — {info}")
+    lines = [l for l in lines if l]
     if not lines and not doubts:
         return
     texts = []
@@ -1047,6 +1053,12 @@ async def handle_event(ev):
     if not mode:
         return  # группа не настроена — молчим
     MODE.set(mode)
+    if t == "text" and m.get("text", "").strip().lower().replace(" ", "") in ("#retry", "#повтор", "#ลองใหม่"):
+        n = db.execute("select count(*) from retry where group_id=?", (group,)).fetchone()[0]
+        await line_reply(ev["replyToken"], f"🔁 Retrying {n} saved batch(es)…" if n else "✓ Nothing waiting for retry.")
+        if n:
+            asyncio.create_task(run_retries(group))
+        return
     if t == "text" and m.get("text", "").strip().lower().replace(" ", "") in ("#summary", "#итог", "#สรุป", "summary"):
         now = datetime.now(TH)
         await line_reply(ev["replyToken"], await month_summary(mode, now.year, now.month, partial=True, group=group))
@@ -1250,7 +1262,7 @@ async def process_simple(group, items, reply_token, mode):
             res = await analyze(chunk, system, ENTRY_TOOL)
         except Exception as e:
             log.exception("analyze failed")
-            out.append((None, f"⚠️ Could not read these messages ({type(e).__name__}). Please re-send.", None))
+            out.append((None, retry_later(group, chunk, e), None))
             continue
         srcs = {x.get("source_index") for x in (res.get("entries") or [])}
         for k, e in enumerate(res.get("entries") or []):
@@ -1328,6 +1340,7 @@ async def process_simple(group, items, reply_token, mode):
                 out.append((qt, f"↺ Already saved: {fmt(p)}", None))
             else:
                 out.append((qt, f"⚠️ {fmt(p)} — {info}", None))
+    out = [o for o in out if o[1]]
     if not out:
         return
     # пузыри: по одному на исходную картинку (цитатой), максимум 5 в одном ответе — лишнее в последний
@@ -1538,9 +1551,86 @@ async def monthly_loop():
         await asyncio.sleep(1800)
 
 
+# ════════ повтор после сбоя ИИ (кончился баланс, перегрузка, сеть) ════════
+RETRYING = contextvars.ContextVar("retrying", default=None)   # список сбоев текущего повтора
+RETRY_EVERY = int(os.environ.get("RETRY_EVERY", "600"))
+RETRY_MAX = 300   # ~2 суток при 10 минутах
+
+
+def _ser(items):
+    out = []
+    for it in items:
+        d = {k: v for k, v in it.items() if k not in ("jpeg", "raw")}
+        for k in ("jpeg", "raw"):
+            if it.get(k) is not None:
+                d["_b64_" + k] = base64.b64encode(it[k]).decode()
+        out.append(d)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _deser(txt):
+    items = json.loads(txt)
+    for it in items:
+        for k in ("jpeg", "raw"):
+            if "_b64_" + k in it:
+                it[k] = base64.b64decode(it.pop("_b64_" + k))
+    return items
+
+
+def retry_later(group, items, err) -> str:
+    """Не просим пересылать: сохраняем сообщения и повторим сами, когда ИИ снова доступен."""
+    failed = RETRYING.get()
+    if failed is not None:          # это уже повтор — строку оставляем в очереди
+        failed.append(err)
+        return ""
+    db.execute("insert into retry(group_id, mode, items, ts) values(?,?,?,?)",
+               (group, MODE.get(), _ser(items), int(time.time())))
+    db.commit()
+    n = len(items)
+    return (f"⏳ Could not read {n} message(s) right now ({type(err).__name__}). Saved — I'll retry automatically "
+            f"and post the result here. No need to re-send.")
+
+
+async def run_retries(only_group: str | None = None) -> int:
+    done = 0
+    rows = db.execute("select id, group_id, mode, items, tries from retry order by id").fetchall()
+    for rid, gid, mode, items_txt, tries in rows:
+        if only_group and gid != only_group:
+            continue
+        failed = []
+        tok = RETRYING.set(failed)
+        try:
+            await run_batch((gid, "retry"), {"items": _deser(items_txt), "reply": None}, mode or "djshop")
+        except Exception as e:
+            log.exception("retry run failed"); failed.append(e)
+        finally:
+            RETRYING.reset(tok)
+        if failed:
+            if tries + 1 >= RETRY_MAX:
+                db.execute("delete from retry where id=?", (rid,))
+                await line_push(gid, "⚠️ Still could not read some earlier messages after 2 days — please re-send them.")
+            else:
+                db.execute("update retry set tries=tries+1 where id=?", (rid,))
+            db.commit()
+            break           # ИИ всё ещё недоступен — остальное не трогаем
+        db.execute("delete from retry where id=?", (rid,)); db.commit(); done += 1
+    return done
+
+
+async def retry_loop():
+    while True:
+        await asyncio.sleep(RETRY_EVERY)
+        try:
+            if db.execute("select 1 from retry limit 1").fetchone():
+                await run_retries()
+        except Exception:
+            log.exception("retry loop")
+
+
 @app.on_event("startup")
 async def _start_loops():
     asyncio.create_task(monthly_loop())
+    asyncio.create_task(retry_loop())
 
 
 @app.post("/callback")
