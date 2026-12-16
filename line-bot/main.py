@@ -148,6 +148,39 @@ def to_jpeg(data: bytes, max_side=1400, q=80) -> bytes:
     return out.getvalue()
 
 
+HI_MAX_PX = 1_150_000   # предел, выше которого Claude всё равно уменьшает картинку сам
+
+
+def hi_jpeg(data: bytes) -> bytes | None:
+    """Крупная копия для перечитывания, если первое чтение вызвало сомнение (чек мелко в кадре).
+    None — оригинал и так не больше экономного размера."""
+    im = Image.open(io.BytesIO(data)).convert("RGB")
+    if im.width * im.height <= IMG_MAX_PX * 1.1:
+        return None
+    im.thumbnail((1568, 1568))
+    px = im.width * im.height
+    if px > HI_MAX_PX:
+        k = (HI_MAX_PX / px) ** 0.5
+        im = im.resize((int(im.width * k), int(im.height * k)), Image.LANCZOS)
+    out = io.BytesIO(); im.save(out, "JPEG", quality=88)
+    return out.getvalue()
+
+
+def entry_doubt(e: dict) -> bool:
+    try:
+        mism = bool(e.get("total") and e.get("items_sum") and abs(float(e["total"]) - float(e["items_sum"])) > 0.5)
+    except Exception:
+        mism = False
+    return mism or e.get("confidence") == "low"
+
+
+def hi_version(items: list) -> list | None:
+    """Та же пачка с крупными картинками; None — крупнее нечего."""
+    if not any(it.get("hi") for it in items):
+        return None
+    return [{**it, "jpeg": it["hi"]} if it.get("hi") else it for it in items]
+
+
 def pdf_first_page_jpeg(data: bytes) -> bytes | None:
     try:
         import pypdfium2 as pdfium
@@ -847,6 +880,10 @@ async def run_batch(key, b, mode):
             continue
         try:
             res = await analyze(items)
+            hi = hi_version(items)
+            if hi and any(p.get("confidence") == "low" for p in res.get("payments") or []):
+                log.info("doubt → re-reading %d item(s) in high resolution", len(items))
+                res = await analyze(hi)
         except Exception as e:
             log.exception("analyze failed")
             lines.append(retry_later(group, items, e))
@@ -1041,7 +1078,7 @@ async def show_pending(ev, group):
 def serialize(items):
     out = []
     for it in items:
-        d = {k: v for k, v in it.items() if k not in ("jpeg", "raw", "preview")}
+        d = {k: v for k, v in it.items() if k not in ("jpeg", "raw", "preview", "hi")}
         if it.get("jpeg") or it.get("preview"):
             d["jpeg_b64"] = base64.b64encode(it.get("jpeg") or it.get("preview")).decode()
         out.append(d)
@@ -1166,7 +1203,8 @@ async def handle_event(ev):
         if t == "text":
             await handle_text(ev, group)
         elif t == "image":
-            add_item(ev, group, {"kind": "image", "jpeg": to_jpeg(await line_content(m["id"]))})
+            raw = await line_content(m["id"])
+            add_item(ev, group, {"kind": "image", "jpeg": to_jpeg(raw), "hi": hi_jpeg(raw)})
         elif t == "file" and m.get("fileName", "").lower().endswith(".pdf"):
             raw = await line_content(m["id"])  # файлы в LINE истекают — качаем сразу
             add_item(ev, group, {"kind": "pdf", "raw": raw, "name": m.get("fileName"),
@@ -1235,7 +1273,9 @@ LINE-группы: текстовые заметки трат (обычно НА
   без общего total) — отдельные записи.
 • «+500 …» — поступление: type="income", категория из salary / freelance / gift / investment.
 • Фото чека: amount = итог (Total / รวม / ยอดสุทธิ / ИТОГО), date — с чека, description — магазин
-  и главные товары. Если заметка и чек про одну покупку — ОДНА запись (сумма из заметки, если она
+  и главные товары. На тайских чеках (7-Eleven и др.): «ยอดสุทธิ N ชิ้น X» — итог X;
+  «เงินสด/เงินทอน 100.00 11.00» — сколько дали наличными и сдача, это НЕ товары и НЕ сумма;
+  items_sum — только строки товаров. Названия товаров переписывай как напечатано, не угадывай. Если заметка и чек про одну покупку — ОДНА запись (сумма из заметки, если она
   есть, иначе с чека). Слип банка: сумма перевода (после «จำนวนเงิน» / «เงินออก»), НЕ остаток
   «คงเหลือ»; wallet="card".
 • Категория (category) — ТОЛЬКО из списка:
@@ -1437,6 +1477,11 @@ async def process_simple(group, items, reply_token, mode):
                 system = SYSTEM_TSHIRT + ("\nУже записанные заказы: " + "; ".join(
                     f"{n} — {t:g} ฿" for n, t, pd, _ in op) if op else "\nЗаписанных заказов пока нет.")
             res = await analyze(chunk, system, ENTRY_TOOL)
+            hi = hi_version(chunk)
+            if hi and any(entry_doubt(e) for e in res.get("entries") or []):
+                # сомнение (итог ≠ сумме позиций, низкая уверенность) — перечитываем крупно, платим только тут
+                log.info("doubt → re-reading %d item(s) in high resolution", len(chunk))
+                res = await analyze(hi, system, ENTRY_TOOL)
         except Exception as e:
             log.exception("analyze failed")
             out.append((None, retry_later(group, chunk, e), None))
@@ -1886,8 +1931,8 @@ RETRY_MAX = 300   # ~2 суток при 10 минутах
 def _ser(items):
     out = []
     for it in items:
-        d = {k: v for k, v in it.items() if k not in ("jpeg", "raw")}
-        for k in ("jpeg", "raw"):
+        d = {k: v for k, v in it.items() if k not in ("jpeg", "raw", "hi")}
+        for k in ("jpeg", "raw", "hi"):
             if it.get(k) is not None:
                 d["_b64_" + k] = base64.b64encode(it[k]).decode()
         out.append(d)
@@ -1897,7 +1942,7 @@ def _ser(items):
 def _deser(txt):
     items = json.loads(txt)
     for it in items:
-        for k in ("jpeg", "raw"):
+        for k in ("jpeg", "raw", "hi"):
             if "_b64_" + k in it:
                 it[k] = base64.b64decode(it.pop("_b64_" + k))
     return items
