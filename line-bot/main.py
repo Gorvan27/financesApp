@@ -7,11 +7,14 @@ Shop Accountant — LINE-бот учёта расходов DJ Shop.
 
 Режим DRY_RUN=1 (по умолчанию): бот только отвечает «записал бы», в таблицу не пишет.
 """
-import asyncio, contextvars, base64, hashlib, hmac, io, json, logging, os, re, sqlite3, time, uuid
+import asyncio, calendar, contextvars, base64, hashlib, hmac, io, json, logging, os, re, secrets, shutil, sqlite3, time, uuid
 from datetime import datetime, timezone, timedelta
 
 import httpx
 from fastapi import FastAPI, Request, Response, BackgroundTasks
+from fastapi.responses import FileResponse
+from datetime import date
+import statement as ST
 from PIL import Image
 
 log = logging.getLogger("shopbot")
@@ -39,6 +42,8 @@ db.execute("create table if not exists written(msg_id text primary key, tx_id te
 db.execute("create table if not exists groups(group_id text primary key, mode text, ts integer)")
 db.execute("create table if not exists orders(group_id text, name text, total real, paid real, items text, ts integer, primary key(group_id, name))")
 db.execute("create table if not exists retry(id integer primary key autoincrement, group_id text, mode text, items text, ts integer, tries integer default 0)")
+db.execute("create table if not exists stmts(id integer primary key autoincrement, group_id text, start text, end_ text, "
+           "kind text, ids text, token text, ts integer)")
 db.execute("create table if not exists usage(day text primary key, calls integer, inp integer, outp integer)")
 db.execute("create table if not exists summaries(group_id text, month text, ts integer, primary key(group_id, month))")
 if GROUP_ID:  # группа из старой настройки — DJ Shop
@@ -226,6 +231,9 @@ SYSTEM = f"""Ты бухгалтер магазина DJ Shop (Паттайя, �
   «ยกเลิกออเดอร์» и т.п. → refund=true, source="bank_slip", amount со слипа,
   description по-английски: «Refund to customer <имя получателя> — <причина: paid by mistake /
   overpaid / order cancelled>». Скрин чата с клиентом — контекст, не отдельная оплата.
+- incoming=true — деньги ПРИШЛИ магазину, а не ушли: получатель (ไปยัง / To / ผู้รับ) — сам магазин
+  «บจก. ดีเจ ครอบรูป ร่ำรวย» / DJ Shop, или уведомление «เงินเข้า», «รับเงิน», «รับโอน», «Deposit»,
+  «Received». Это оплата клиента, НЕ расход — в этой группе пишем только траты.
 - internal_transfer=true, если деньги переведены на собственный счёт отправителя/компании
   (тот же человек или та же компания с обеих сторон), это не расход.
 - confidence: high — сумма и дата чётко видны на слипе; low — что-то обрезано, размыто или неясно.
@@ -248,6 +256,7 @@ TOOL = {
                 "payee": {"type": ["string", "null"]},
                 "description": {"type": "string"},
                 "internal_transfer": {"type": "boolean"},
+                "incoming": {"type": "boolean", "description": "true — деньги пришли магазину (оплата клиента), не расход"},
                 "confidence": {"type": "string", "enum": ["high", "low"]},
                 "issue": {"type": ["string", "null"], "description": "что не так, если confidence=low"},
                 "image_index": {"type": "integer"},
@@ -410,24 +419,23 @@ def _img(it):
         return None
 
 
-def collage(imgs: list, cell=700, max_bytes=900_000) -> bytes:
-    """Склейка: слип первым, затем контекст; 1–2 колонки, белый фон."""
-    thumbs = []
-    for im in imgs:
-        im = im.copy(); im.thumbnail((cell, int(cell * 1.8))); thumbs.append(im)
-    cols = 1 if len(thumbs) == 1 else 2
-    rows = [thumbs[i:i + cols] for i in range(0, len(thumbs), cols)]
-    pad = 12
-    W = cols * cell + (cols + 1) * pad
-    H = sum(max(t.height for t in r) for r in rows) + (len(rows) + 1) * pad
-    canvas = Image.new("RGB", (W, H), "white")
-    y = pad
-    for r in rows:
-        x = pad
-        for t in r:
-            canvas.paste(t, (x + (cell - t.width) // 2, y)); x += cell + pad
-        y += max(t.height for t in r) + pad
-    q = 82
+def collage(imgs: list, height=1300, max_w=3400, max_bytes=900_000) -> bytes:
+    """Склейка в ОДИН РЯД (слип первым, затем контекст), одной высоты: в распечатке такая картинка
+    ложится на альбомный лист крупно, а не тремя мелкими друг над другом."""
+    h = min(height, max(im.height for im in imgs))
+    thumbs = [im.resize((max(1, round(im.width * h / im.height)), h), Image.LANCZOS) for im in imgs]
+    pad = 16
+    W = sum(t.width for t in thumbs) + pad * (len(thumbs) + 1)
+    if W > max_w:   # много картинок — уменьшаем всю полосу
+        k = max_w / W
+        thumbs = [t.resize((max(1, int(t.width * k)), max(1, int(t.height * k))), Image.LANCZOS) for t in thumbs]
+        h = thumbs[0].height
+        W = sum(t.width for t in thumbs) + pad * (len(thumbs) + 1)
+    canvas = Image.new("RGB", (W, h + 2 * pad), "white")
+    x = pad
+    for t in thumbs:
+        canvas.paste(t, (x, pad)); x += t.width + pad
+    q = 85
     while True:
         out = io.BytesIO(); canvas.save(out, "JPEG", quality=q)
         if out.tell() <= max_bytes or q <= 40:
@@ -850,6 +858,9 @@ async def run_batch(key, b, mode):
                          + (f" — {short(res.get('ignored'))}" if res.get("ignored") else "")
                          + ". If it is an expense, send the bank slip or add it manually.")
         for p in pays:
+            if p.get("incoming"):  # оплата клиента магазину — в группе DJ Shop пишем только траты
+                lines.append(f"ℹ️ Incoming payment {fmt(p)} — not recorded (this group records expenses only).")
+                continue
             if p.get("payment_status") == "failed":  # неудачная попытка списания — не расход
                 lines.append(f"✗ Payment FAILED on the receipt, not saved: {fmt(p)}")
                 continue
@@ -1125,6 +1136,20 @@ async def handle_event(ev):
         if n:
             asyncio.create_task(run_retries(group))
         return
+    if t == "text" and STMT_CMD.match(m.get("text", "").strip()):
+        if mode != "djshop":
+            await line_reply(ev["replyToken"], "Statements for printing are made in the DJ Shop group.")
+            return
+        arg = STMT_CMD.sub("", m["text"].strip()).strip()
+        per = statement_period(group, arg, m.get("ts") or ev.get("timestamp"))
+        if isinstance(per, str):
+            await line_reply(ev["replyToken"], per)
+            return
+        a, b = per
+        await line_reply(ev["replyToken"], f"⏳ Preparing the statement {a:%d.%m}–{b:%d.%m.%Y} (receipts PDF + Excel), "
+                                           f"about 1–2 min… / กำลังทำรายงาน")
+        asyncio.create_task(send_statement(group, a, b, "manual"))
+        return
     if t == "text" and m.get("text", "").strip().lower().replace(" ", "") in ("#usage", "#tokens", "#токены", "#расход", "#โทเคน"):
         await line_reply(ev["replyToken"], usage_report())
         return
@@ -1185,7 +1210,9 @@ async def setup_group(ev, group, arg):
                         "Cash by default. Category: Food, Transport, Shopping… (any language).",
             "tshirt": "Send order sheets (ใบสั่งซื้อ) with designs — I record the FULL order total and sizes. "
                       "Deposits are not recorded. Sale without a sheet: «+600 L2 XL2». Refund: «-500 refund». #orders — list."}
-    await line_reply(ev["replyToken"], f"✓ This group = {MODES[mode]}.\n{tips[mode]}\n#summary — totals for this month.")
+    await line_reply(ev["replyToken"], f"✓ This group = {MODES[mode]}.\n{tips[mode]}\n#summary — totals for this month."
+                         + ("\n#statement — expenses for printing (receipts PDF + Excel); sent automatically on the 5th."
+                            if mode == "djshop" else ""))
 
 
 # категории приложения: встроенные — по id, свои — по названию
@@ -1701,6 +1728,155 @@ async def monthly_loop():
         await asyncio.sleep(1800)
 
 
+# ════════ выписка для печати: 5-го числа сама + #statement по запросу ════════
+FILES_DIR = os.environ.get("FILES_DIR", "/data/files" if os.path.isdir("/data") else "files")
+PUBLIC_URL = os.environ.get("PUBLIC_URL") or (f"https://{os.environ['FLY_APP_NAME']}.fly.dev" if os.environ.get("FLY_APP_NAME") else "")
+STATEMENT_DAY = int(os.environ.get("STATEMENT_DAY", "5"))
+STATEMENT_START = os.environ.get("STATEMENT_START", "2026-12-06")   # 01.11–05.12 уже выдана вручную
+FILES_KEEP_DAYS = 180
+STMT_CMD = re.compile(r"^#\s*(?:statement|statements|выписка|выписку|รายงาน|ใบเสร็จ)\b", re.I)
+_stmt_lock = asyncio.Lock()
+
+
+def _last_day_prev_month(d: date) -> date:
+    return d.replace(day=1) - timedelta(days=1)
+
+
+def next_auto_start(group: str) -> date:
+    row = db.execute("select max(end_) from stmts where group_id=? and kind='auto'", (group,)).fetchone()
+    return date.fromisoformat(row[0]) + timedelta(days=1) if row and row[0] else date.fromisoformat(STATEMENT_START)
+
+
+def statement_period(group: str, arg: str, ts_ms=None):
+    """'' → последняя выданная выписка заново (с дописанными задним числом тратами); нет такой —
+    текущий период до сегодня. 'now' → текущий период. '12' / 'dec' / 'ธ.ค.' → месяц.
+    '06.12-31.12' / '6 Dec - 31 Dec' → свой период. → (start, end) или текст ошибки."""
+    today = datetime.now(TH).date()
+    a = (arg or "").strip().lower()
+    if not a:
+        row = db.execute("select start, end_ from stmts where group_id=? order by id desc limit 1", (group,)).fetchone()
+        if row:
+            return date.fromisoformat(row[0]), date.fromisoformat(row[1])
+        a = "now"
+    if a in ("now", "сейчас", "ตอนนี้", "current", "текущий"):
+        return next_auto_start(group), today
+    mon = int(a) if a.isdigit() and 1 <= int(a) <= 12 else \
+        next((v for k, v in MONTHS.items() if a.rstrip(".").startswith(k) and len(a) <= 12), None)
+    if mon and not re.search(r"\d{1,2}\s*[-–—]", a) and not DATE_NUM_RE.search(a):
+        y = today.year if mon <= today.month else today.year - 1
+        return date(y, mon, 1), date(y, mon, calendar.monthrange(y, mon)[1])
+    parts = re.split(r"\s*(?:–|—|\bto\b|\bпо\b|ถึง|\s-\s|(?<=\d)-(?=\d{1,2}[./\s]))\s*", a, maxsplit=1)
+    if len(parts) == 2:
+        ahead = int((time.time() + 62 * 86400) * 1000)   # конец периода может быть ещё впереди (31.12)
+        d1 = find_date(parts[0], ts_ms)[0] or find_date(parts[0], ahead)[0]
+        d2 = find_date(parts[1], ts_ms)[0]
+        if not d2 or (d1 and d2 < d1):   # «6.12-31.12»: конец периода — ближайший после начала
+            d2 = find_date(parts[1], ahead)[0] or d2
+        if d1 and d2:
+            d1, d2 = date.fromisoformat(d1), date.fromisoformat(d2)
+            if d1 > d2:
+                d1, d2 = d2, d1
+            if (d2 - d1).days > 120:
+                return "⚠️ Period is too long — max 4 months per statement."
+            return d1, d2
+    return ("Send:\n#statement — re-issue the last statement (with entries added later)\n"
+            "#statement now — from the last statement until today\n#statement 12 — a month\n"
+            "#statement 06.12-31.12 — any period")
+
+
+async def fetch_photo(url: str) -> bytes:
+    """Фото записи лежит в Google Drive (доступ «по ссылке») — качаем напрямую."""
+    m = re.search(r"/d/([\w-]{20,})|[?&]id=([\w-]{20,})", url or "")
+    if not m:
+        raise ValueError("not a Drive link")
+    fid = m.group(1) or m.group(2)
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as c:
+        r = await c.get(f"https://drive.google.com/uc?export=download&id={fid}")
+        r.raise_for_status()
+        if not r.headers.get("content-type", "").startswith("image/"):
+            raise ValueError(f"not an image: {r.headers.get('content-type')}")
+        return r.content
+
+
+def _link(path: str) -> str:
+    rel = os.path.relpath(path, FILES_DIR).replace(os.sep, "/")
+    return f"{PUBLIC_URL}/f/{rel}"
+
+
+async def send_statement(group: str, a: date, b: date, kind: str) -> bool:
+    async with _stmt_lock:   # одна сборка за раз — памяти у машины немного
+        try:
+            rows = await sheet_rows()
+            if rows is None:
+                await line_push(group, "⚠️ Could not read the table — try #statement again in a few minutes.")
+                return False
+            token = secrets.token_urlsafe(16)
+            res = await ST.build(rows, a, b, os.path.join(FILES_DIR, token), fetch_photo, CATEGORY, log)
+        except Exception as e:
+            log.exception("statement failed")
+            await line_push(group, f"⚠️ Statement failed ({type(e).__name__}). Try #statement again later.")
+            return False
+        prev = db.execute("select ids from stmts where group_id=? and start=? and end_=? order by id desc limit 1",
+                          (group, a.isoformat(), b.isoformat())).fetchone()
+        db.execute("insert into stmts(group_id, start, end_, kind, ids, token, ts) values(?,?,?,?,?,?,?)",
+                   (group, a.isoformat(), b.isoformat(), kind, json.dumps(res["ids"]), token, int(time.time())))
+        db.commit()
+        L = [f"🧾 DJ Shop expenses {a:%d.%m}–{b:%d.%m.%Y} · รายงานค่าใช้จ่าย {res['period']}",
+             f"{res['n']} entries · total {_money(res['tot'])}",
+             f"  💼 salary & commission {_money(res['sal'])} · other {_money(res['other'])}",
+             f"  💳 card {_money(res['card'])} · 💵 cash {_money(res['cash'])}",
+             f"🖨 Receipts for printing (PDF, {res['pages']} pages): {_link(res['pdf'])}",
+             f"📊 Excel: {_link(res['xlsx'])}"]
+        if prev:
+            old = set(json.loads(prev[0]))
+            new = [r for r in res["rows"] if r["id"] not in old]
+            gone = len(old - set(res["ids"]))
+            if new or gone:
+                L.append(f"➕ Changed since the last issue: {len(new)} added" + (f", {gone} removed" if gone else ""))
+                L += [f"  • {r['date'][8:]}.{r['date'][5:7]} {_money(r['amount'])} {short(r['desc'], 40)}" for r in new[:10]]
+            else:
+                L.append("No changes since the last issue.")
+        flags = []
+        if res["checks"]:
+            flags.append(f"{res['checks']} marked CHECK")
+        if res["dups"]:
+            flags.append(f"{res['dups']} possible duplicates (same amount, same day)")
+        if flags:
+            L.append("⚠️ " + ", ".join(flags) + " — highlighted yellow. Fix or delete in the app, then send #statement.")
+        if res["excl"]:
+            L.append(f"Not counted (customer refunds / T-shirts): {len(res['excl'])} · {_money(sum(r['amount'] for r in res['excl']))} — last sheet of the Excel.")
+        nophoto = sum(1 for r in res["rows"] if not r["photo"] or r.get("img_failed"))
+        if nophoto:
+            L.append(f"📷 {nophoto} entries without a photo in the PDF.")
+        L.append("Added an expense later (e.g. cash salary)? Write it with its date: «-25000 salary Ann 31/12», then send #statement.")
+        return bool(await line_push(group, "\n".join(L)))
+
+
+def cleanup_files():
+    cut = time.time() - FILES_KEEP_DAYS * 86400
+    for tok, ts in db.execute("select token, ts from stmts where ts < ?", (int(cut),)).fetchall():
+        shutil.rmtree(os.path.join(FILES_DIR, tok), ignore_errors=True)
+
+
+async def statement_loop():
+    """5-го числа после 9:00 — выписка с конца прошлой выписки по последний день прошлого месяца."""
+    while True:
+        try:
+            now = datetime.now(TH)
+            if STATEMENT_DAY <= now.day <= STATEMENT_DAY + 5 and (now.day > STATEMENT_DAY or now.hour >= 9):
+                end = _last_day_prev_month(now.date())
+                for gid, mode in db.execute("select group_id, mode from groups").fetchall():
+                    if mode != "djshop":
+                        continue
+                    start = next_auto_start(gid)
+                    if start <= end:
+                        await send_statement(gid, start, end, "auto")
+            cleanup_files()
+        except Exception:
+            log.exception("statement loop")
+        await asyncio.sleep(1800)
+
+
 # ════════ повтор после сбоя ИИ (кончился баланс, перегрузка, сеть) ════════
 RETRYING = contextvars.ContextVar("retrying", default=None)   # список сбоев текущего повтора
 RETRY_EVERY = int(os.environ.get("RETRY_EVERY", "600"))
@@ -1781,6 +1957,20 @@ async def retry_loop():
 async def _start_loops():
     asyncio.create_task(monthly_loop())
     asyncio.create_task(retry_loop())
+    asyncio.create_task(statement_loop())
+
+
+@app.get("/f/{token}/{name}")
+def get_file(token: str, name: str):
+    """Файлы выписки по ссылке со случайным токеном (ссылку знает только группа)."""
+    if not re.fullmatch(r"[\w-]{16,40}", token) or not re.fullmatch(r"[\w.-]{1,80}\.(?:pdf|xlsx)", name):
+        return Response(status_code=404)
+    p = os.path.join(FILES_DIR, token, name)
+    if not os.path.isfile(p):
+        return Response(status_code=404)
+    mt = "application/pdf" if name.endswith(".pdf") else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return FileResponse(p, media_type=mt, filename=name,
+                        content_disposition_type="inline" if name.endswith(".pdf") else "attachment")
 
 
 @app.post("/callback")
