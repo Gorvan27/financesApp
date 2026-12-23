@@ -839,6 +839,62 @@ def chunk_units(units: list, limit: int) -> list:
     return chunks
 
 
+# ════════ отозванные сообщения («отозвать» в LINE) — не записываем, а записанное убираем ════════
+UNSENT: dict[str, float] = {}
+
+
+def is_unsent(it: dict) -> bool:
+    return str(it.get("msg_id", "")) in UNSENT
+
+
+async def handle_unsend(group: str, mid: str):
+    if not mid:
+        return
+    UNSENT[mid] = time.time()
+    for k in [k for k, v in UNSENT.items() if time.time() - v > 86400]:
+        UNSENT.pop(k, None)
+    # 1) ещё ждёт в пачке — просто выкидываем, ничего не пишем
+    for key, b in list(batches.items()):
+        if key[0] == group and any(str(i.get("msg_id")) == mid for i in b["items"]):
+            b["items"] = [i for i in b["items"] if str(i.get("msg_id")) != mid]
+            if not b["items"]:
+                if b.get("task"):
+                    b["task"].cancel()
+                batches.pop(key, None)
+            log.info("unsent %s removed from the waiting batch", mid)
+            return
+    db.execute("delete from pending where msg_id=?", (mid,))
+    for rid, items in db.execute("select id, items from retry where group_id=?", (group,)).fetchall():
+        its = [i for i in json.loads(items) if str(i.get("msg_id")) != mid]
+        if not its:
+            db.execute("delete from retry where id=?", (rid,))
+        elif len(its) != len(json.loads(items)):
+            db.execute("update retry set items=? where id=?", (json.dumps(its), rid))
+    db.commit()
+    # 2) уже записано — удаляем записи, созданные из этого сообщения (их id: line_t<msgId>_<n>)
+    tag = f"line_t{mid}_"
+    gone = []
+    for wmid, txs in db.execute("select msg_id, tx_id from written where tx_id like ?", (f"%{tag}%",)).fetchall():
+        txs = json.loads(txs)
+        hit = [x for x in txs if str(x).startswith(tag)]
+        for x in hit:
+            await sheets_post({"action": "delete", "id": x})
+            gone.append(x)
+        rest = [x for x in txs if x not in hit]
+        if rest:
+            db.execute("update written set tx_id=? where msg_id=?", (json.dumps(rest), wmid))
+        else:
+            db.execute("delete from written where msg_id=?", (wmid,))
+    db.commit()
+    if gone and not DRY_RUN:
+        rows = await sheet_rows() or []
+        desc = [f"{r[2]} ฿ · {short(str(r[5]), 50)}" for r in rows if len(r) > 9 and r[9] in gone]
+        await line_push(group, "↩️ A message was unsent — removed the entry made from it:\n" +
+                        ("\n".join(desc) if desc else f"{len(gone)} entry(ies)") +
+                        "\nIf this was a correction, the new message is recorded separately.")
+        log.info("unsent %s → deleted %s", mid, gone)
+
+
 async def process_batch(key):
     await asyncio.sleep(BATCH_WAIT)
     b = batches.pop(key, None)
@@ -849,7 +905,9 @@ async def process_batch(key):
 
 async def run_batch(key, b, mode):
     MODE.set(mode)
-    group, all_items = key[0], b["items"]
+    group, all_items = key[0], [i for i in b["items"] if not is_unsent(i)]
+    if not all_items:
+        return
     if mode in ("personal", "tshirt"):
         await process_simple(group, all_items, b.get("reply"), mode)
         return
@@ -1156,6 +1214,9 @@ async def handle_event(ev):
     if ev.get("type") == "join" and group:
         await line_reply(ev["replyToken"], "Hi! I'm the accountant bot 🧾 Tell me what this group is for — send one of:\n"
                          "#setup djshop — DJ Shop expenses\n#setup personal — personal expenses\n#setup tshirt — T-shirt sales")
+        return
+    if ev.get("type") == "unsend" and group:
+        await handle_unsend(group, str(ev.get("unsend", {}).get("messageId", "")))
         return
     if ev.get("type") != "message" or not group:
         return
@@ -1551,6 +1612,9 @@ async def process_simple(group, items, reply_token, mode):
                 p["description"] = f"⚠️ CHECK: {check} · {p['description']}"; p["_check"] = True
             if not p["ref"]:
                 p["_txid"] = f"line_t{src['msg_id']}_{k}"
+            if is_unsent(src):   # отозвали, пока ИИ читал пачку
+                log.info("skip entry from unsent message %s", src.get("msg_id"))
+                continue
             try:
                 ok, info = await write(p, chunk if src.get("kind") in ("image", "pdf") or any(
                     it.get("kind") in ("image", "pdf") for it in chunk) else [], None)
